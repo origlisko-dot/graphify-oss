@@ -267,6 +267,66 @@ def test_city_map_has_regions_districts_and_a_reason():
     assert city["legend"]
 
 
+def test_hnsw_recall_matches_brute_force():
+    import numpy as np
+    from graphify.cartograph_ann import NumpyHNSW
+
+    rng = np.random.default_rng(1)
+    vectors = rng.normal(size=(300, 24)).astype(np.float32)
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    index = NumpyHNSW(24)
+    index.build(vectors)
+    recalls = []
+    for query in vectors[::25]:
+        approx = {i for i, _ in index.search(query, 10)}
+        exact = {i for i, _ in index.brute(query, 10)}
+        recalls.append(len(approx & exact) / 10)
+    assert sum(recalls) / len(recalls) >= 0.9
+
+
+def test_similar_falls_back_without_a_saved_model_index():
+    graph = nx.DiGraph()
+    graph.add_node("total", label="calculate_total()", source_file="a.py", source_location="L1")
+    graph.add_node("tax", label="calculate_tax()", source_file="a.py", source_location="L8")
+    graph.add_node("widget", label="unrelated_widget()", source_file="b.py", source_location="L2")
+    payload = json.loads(dispatch(
+        "graphify_similar", {"symbol": "calculate_total"}, graph, graph_path=None, root=None, loaded=True,
+    ))
+    assert payload["similar"]
+    assert payload["similar"][0]["id"] == "tax"
+    assert payload["backend"]
+
+
+def test_console_is_webgl_and_city_has_territories(tmp_path):
+    pytest.importorskip("starlette")
+    from starlette.testclient import TestClient
+    from graphify import serve as serve_mod
+    from graphify.cartograph_console import console_html
+
+    page = console_html()
+    assert "webgl2" in page
+    assert "minimap" in page
+    assert "code city" in page.lower() or "This is a code city" in page
+    graph = tmp_path / "graph.json"
+    graph.write_text(json.dumps({
+        "directed": True,
+        "nodes": [
+            {"id": "a", "label": "alpha()", "source_file": "app.py", "source_location": "L1", "community": 0},
+            {"id": "b", "label": "beta()", "source_file": "lib.py", "source_location": "L2", "community": 1},
+        ],
+        "edges": [{"source": "a", "target": "b", "relation": "calls", "confidence": "EXTRACTED"}],
+    }), encoding="utf-8")
+    app = serve_mod._build_http_app(str(graph), json_response=True)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        html = client.get("/cartograph")
+        assert html.status_code == 200
+        assert "webgl2" in html.text
+        city = client.get("/api/city").json()
+        assert city["engine"] == "webgl"
+        assert city["regions"][0]["polygon"]
+        assert city["buildings"]
+
+
 def test_benchmark_reports_positive_times():
     from graphify.cartograph_search import benchmark
 

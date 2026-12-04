@@ -133,6 +133,7 @@ def refresh_repository(root: Path, *, pull: bool = True, reindex: bool = True, d
     if reindex:
         steps.append([sys.executable, "-m", "graphify", "update", str(root)])
     steps.append("history")
+    steps.append("ann")
     steps.append("stamp")
     if dry_run:
         return {"dry_run": True, "repository": str(root), "steps": steps}
@@ -148,8 +149,22 @@ def refresh_repository(root: Path, *, pull: bool = True, reindex: bool = True, d
     from graphify.cartograph_history import write_history
 
     history = write_history(root)
-    stamp = write_refresh_stamp(root, extra={"commits_scanned": len(history.get("commits") or [])})
-    return {"dry_run": False, "repository": str(root), "last_refresh": stamp["last_refresh"], "notes": notes}
+    ann = {"skipped": True}
+    try:
+        from graphify.serve import _load_graph
+
+        graph_path = root / "graphify-out" / "graph.json"
+        if graph_path.is_file():
+            from graphify.cartograph_ann import sync_index
+
+            ann = sync_index(_load_graph(str(graph_path)), root)
+    except Exception as exc:
+        ann = {"skipped": True, "error": type(exc).__name__}
+    stamp = write_refresh_stamp(root, extra={
+        "commits_scanned": len(history.get("commits") or []),
+        "ann_backend": ann.get("backend"),
+    })
+    return {"dry_run": False, "repository": str(root), "last_refresh": stamp["last_refresh"], "notes": notes, "ann": ann}
 
 
 def refresh_workspace(roots: list[Path], *, pull: bool = True, dry_run: bool = False) -> dict:

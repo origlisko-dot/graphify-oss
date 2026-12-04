@@ -205,7 +205,9 @@ OAuth 2.1 (authorization code + PKCE, dynamic client registration) is enabled wi
 
 ## City map, activity, and daily refresh
 
-Open `http://127.0.0.1:8080/cartograph` after `cartograph serve --transport http`. The map draws communities as regions, files as districts, and symbols as buildings. Zoom in for detail. Search flies to a building. Selecting one shows callers and callees. The activity panel is a live SSE stream of MCP tool calls (`CARTOGRAPH_ACTIVITY=0` turns recording off; secrets in arguments are redacted).
+Open `http://127.0.0.1:8080/cartograph` after `cartograph serve --transport http`. The console is a WebGL code city: communities are organic districts, symbols are towers, and warm color means churn or a missing test. Scroll zooms from the whole map to a district. Click a tower to dim the rest and draw its call flows. The activity tab pulses the towers an agent touches; memory reads pulse cyan. `CARTOGRAPH_ACTIVITY=0` turns recording off, and secrets in arguments are redacted. The same page is what the static GitHub Pages export embeds.
+
+`graphify_find` with `semantic: true` fuses lexical matches, degree, and an HNSW index. With `fastembed` installed the index uses the ONNX model `BAAI/bge-small-en-v1.5` (`CARTOGRAPH_EMBED_MODEL` overrides it; `jinaai/jina-embeddings-v2-base-code` is the code-specialized option). `CARTOGRAPH_EMBED_URL` points at an OpenAI-compatible embeddings endpoint instead. `graphify_similar` returns neighbors of one node. Without a model, both fall back to trigram vectors. The index lives in `.cartograph/ann` and only re-embeds nodes whose text changed.
 
 One command writes client config:
 

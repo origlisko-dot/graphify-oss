@@ -42,13 +42,13 @@ def make_routes(graph_path: str, *, oauth=None, webhook_secret: str | None = Non
         return HTMLResponse(console_html())
 
     async def city(_request: Request):
-        from graphify.cartograph_city import build_city
+        from graphify.cartograph_city import build_scene
         from graphify.cartograph_history import read_history
         from graphify.cartograph_rules import violation_files
 
         graph = load_graph()
         repo = root()
-        return JSONResponse(build_city(
+        return JSONResponse(build_scene(
             graph,
             history=read_history(repo),
             violation_files=violation_files(graph, repo),
