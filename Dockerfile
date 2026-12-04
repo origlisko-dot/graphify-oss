@@ -1,3 +1,11 @@
+# Cartograph MCP server as a shared HTTP service.
+#
+# Build:  docker build -t cartograph .
+# Run:    docker run -p 8080:8080 -e CARTOGRAPH_API_KEY="$SECRET" \
+#             -v "$PWD":/work cartograph
+#
+# The process is not root. --schedule pulls and re-indexes /work once a day.
+# --oauth adds OAuth 2.1 with PKCE; the API key still authorizes requests.
 FROM python:3.12-slim-bookworm
 
 RUN apt-get update \
@@ -6,12 +14,12 @@ RUN apt-get update \
 
 WORKDIR /opt/cartograph
 COPY . .
-RUN pip install --no-cache-dir '.[mcp]'
+RUN pip install --no-cache-dir '.[mcp]' \
+    && useradd --create-home --uid 10001 cartograph
 
+USER cartograph
+WORKDIR /work
 EXPOSE 8080
 ENV CARTOGRAPH_SCHEDULE="0 6 * * *"
-# Set CARTOGRAPH_API_KEY before binding a non-loopback host.
-# --oauth keeps API-key auth and adds OAuth 2.1 with PKCE.
-# --schedule pulls and re-indexes once a day inside the container.
 ENTRYPOINT ["python", "-m", "graphify.cartograph"]
 CMD ["serve", "--transport", "http", "--host", "0.0.0.0", "--port", "8080", "--oauth", "--schedule"]
