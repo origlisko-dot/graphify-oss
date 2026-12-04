@@ -201,7 +201,40 @@ cartograph memory recall "display trimming"
 
 `remember` stores a suggestion until `memory keep`. `recall` and `memories_about` read them back and flag a note stale when an anchored file has changed.
 
-What this server does not do: LLM pull-request review, formal verification, billing, or OAuth. Incremental rebuilds use the existing `graphify update` / `graphify watch` commands and the reindex hook above.
+OAuth 2.1 (authorization code + PKCE, dynamic client registration) is enabled with `--oauth`. The API key still authorizes requests and is what approves a new MCP client. Incremental rebuilds use `graphify update`, `cartograph watch`, and verified GitHub/GitLab push hooks.
+
+## City map, activity, and daily refresh
+
+Open `http://127.0.0.1:8080/cartograph` after `cartograph serve --transport http`. The map draws communities as regions, files as districts, and symbols as buildings. Zoom in for detail. Search flies to a building. Selecting one shows callers and callees. The activity panel is a live SSE stream of MCP tool calls (`CARTOGRAPH_ACTIVITY=0` turns recording off; secrets in arguments are redacted).
+
+One command writes client config:
+
+```bash
+cartograph install all
+```
+
+A container keeps itself fresh without a laptop:
+
+```bash
+docker build -t cartograph .
+docker run -e CARTOGRAPH_API_KEY=secret -p 8080:8080 -v "$PWD":/work -w /work cartograph
+```
+
+GitHub Actions refreshes the graph every day (`.github/workflows/cartograph-refresh.yml`) and can publish it on the `cartograph-data` branch. Another repo adopts the same job with:
+
+```yaml
+jobs:
+  refresh:
+    uses: origlisko-dot/graphify-oss/.github/workflows/cartograph-refresh-reusable.yml@v8
+```
+
+Or, after checkout, the composite action `.github/actions/cartograph-refresh`. Clients that should not re-index locally:
+
+```bash
+cartograph serve --from-remote owner/repo
+```
+
+`setup_status` and `graph_stats` with `format=json` include `last_refresh`. `cartograph pr-impact file.py` prints a deterministic impact comment. `cartograph check` enforces `.cartograph/rules.json` plus import cycles.
 
 ---
 

@@ -359,13 +359,18 @@ def test_http_repository_id_selects_a_repo(tmp_path):
     app = serve_mod._build_http_app(str(alpha / "graphify-out" / "graph.json"), json_response=True)
     with TestClient(app, base_url="http://127.0.0.1") as client:
         headers = _session(client)
-        missing = json.loads(_tool(client, headers, "graphify_find", {"name": "only_in_b"}, 2))
-        assert missing["error"] == "repository_required"
+        merged = json.loads(_tool(client, headers, "graphify_find", {"name": "only_in_b"}, 2))
+        assert any(hit["label"] == "only_in_b" for hit in merged["matches"])
         found = json.loads(_tool(
             client, headers, "graphify_find",
             {"name": "only_in_b", "repository_id": "beta"}, 3,
         ))
         assert any(hit["id"] == "only_in_b" for hit in found["matches"])
+        page = client.get("/cartograph")
+        assert "City map" in page.text
+        city = client.get("/api/city")
+        assert city.status_code == 200
+        assert city.json()["regions"]
 
 
 def test_reindex_hook_requires_a_key_and_can_dry_run(tmp_path):

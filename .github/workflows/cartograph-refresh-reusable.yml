@@ -1,0 +1,50 @@
+name: Cartograph refresh (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      branch:
+        description: Branch that stores the published graph
+        type: string
+        default: cartograph-data
+      pages:
+        description: Deploy the static console to GitHub Pages
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/cartograph-refresh
+        with:
+          publish: "true"
+          branch: ${{ inputs.branch }}
+
+  pages:
+    needs: refresh
+    if: inputs.pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+
+      - id: deployment
+        uses: actions/deploy-pages@v4

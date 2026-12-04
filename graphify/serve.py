@@ -3896,7 +3896,7 @@ def _build_server(graph_path: str, *, tool_set: str = "both"):
         )
         if str(arguments.get("format") or "").lower() == "json":
             from graphify.cartograph import graph_stats_json
-            return graph_stats_json(G, len(communities))
+            return graph_stats_json(G, len(communities), root=_graph_root())
         return text
 
     def _build_commit_line() -> str:
@@ -4145,7 +4145,6 @@ def _build_server(graph_path: str, *, tool_set: str = "both"):
         from graphify.cartograph import (
             GRAPH_OPTIONAL,
             REPO_SCOPED,
-            repository_required_message,
             resolve_repository,
         )
         from graphify.paths import graph_root_for as _root_for
@@ -4155,19 +4154,23 @@ def _build_server(graph_path: str, *, tool_set: str = "both"):
             project_path, repo_err = resolve_repository(repository_id, default_root)
             if repo_err:
                 return [types.TextContent(type="text", text=repo_err)]
-        elif (
-            name in REPO_SCOPED
-            and not project_path
-            and not (isinstance(repository_id, str) and repository_id.strip())
-        ):
-            required = repository_required_message(default_root)
-            if required:
-                return [types.TextContent(type="text", text=required)]
         handler = _handlers.get(name)
         if not handler:
             return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
+        use_workspace = (
+            name in REPO_SCOPED
+            and not project_path
+            and not (isinstance(repository_id, str) and repository_id.strip())
+        )
         optional = name in GRAPH_OPTIONAL
         try:
+            if use_workspace:
+                from graphify.cartograph_merge import load_workspace_graph
+
+                merged = load_workspace_graph(default_root, _default_graph_path)
+                if merged is not None:
+                    G, communities = merged
+                    return [types.TextContent(type="text", text=handler(arguments))]
             try:
                 await _warm_graph(project_path)
                 _select_graph(project_path)  # bind G/communities to the target graph
@@ -4287,38 +4290,77 @@ class _ApiKeyMiddleware:
     BaseHTTPMiddleware buffers responses and breaks the Streamable HTTP SSE
     stream. This short-circuits with 401 before the request ever reaches the
     session manager, leaving the streaming path untouched for authorized calls.
+
+    OAuth access tokens are accepted beside the API key. Discovery, dynamic
+    client registration, and the token endpoint stay public so a client can
+    finish the OAuth 2.1 dance.
     """
 
-    def __init__(self, app, api_key: str) -> None:
+    def __init__(self, app, api_key: str | None = None, oauth=None, public_prefixes=(), resource_path: str = "/mcp") -> None:
         self.app = app
-        self._expected = api_key.encode("utf-8")
+        self._expected = api_key.encode("utf-8") if api_key else None
+        self._oauth = oauth
+        self._public = tuple(prefix.rstrip("/") for prefix in public_prefixes)
+        self._resource_path = resource_path
+
+    def _authorized(self, provided: bytes | None) -> bool:
+        import hmac
+        if provided and self._expected and len(provided) == len(self._expected):
+            if hmac.compare_digest(provided, self._expected):
+                return True
+        if provided and self._oauth is not None:
+            try:
+                return bool(self._oauth.valid(provided.decode("utf-8")))
+            except UnicodeError:
+                return False
+        return False
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        import hmac
+        path = scope.get("path") or ""
         headers = dict(scope.get("headers") or [])
+        session = headers.get(b"mcp-session-id") or headers.get(b"x-cartograph-session") or b"local"
+        try:
+            from graphify.cartograph_activity import session_id as _session
+            _session.set(session.decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+        def _is_public(candidate: str) -> bool:
+            for prefix in self._public:
+                if candidate == prefix or candidate.startswith(prefix + "/"):
+                    return True
+            return False
+
+        if _is_public(path):
+            await self.app(scope, receive, send)
+            return
         provided = headers.get(b"x-api-key")
         if provided is None:
-            # RFC 6750: the auth scheme token is case-insensitive.
             scheme, _, token = headers.get(b"authorization", b"").partition(b" ")
             if scheme.lower() == b"bearer" and token:
                 provided = token.strip()
-        # Constant-time compare; reject when no key was supplied at all.
-        if provided is None or not hmac.compare_digest(provided, self._expected):
-            body = b'{"error": "unauthorized"}'
-            await send({
-                "type": "http.response.start",
-                "status": 401,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(body)).encode("ascii")),
-                ],
-            })
-            await send({"type": "http.response.body", "body": body})
+        if self._authorized(provided):
+            await self.app(scope, receive, send)
             return
-        await self.app(scope, receive, send)
+        meta = ""
+        if self._oauth is not None:
+            host = headers.get(b"host", b"127.0.0.1").decode("utf-8", errors="replace")
+            scheme = b"https" if headers.get(b"x-forwarded-proto", b"http") == b"https" else b"http"
+            meta = f'{scheme.decode()}://{host}/.well-known/oauth-protected-resource'
+        body = b'{"error": "unauthorized"}'
+        response_headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode("ascii")),
+        ]
+        if meta:
+            response_headers.append((
+                b"www-authenticate",
+                f'Bearer resource_metadata="{meta}", error="unauthorized"'.encode("utf-8"),
+            ))
+        await send({"type": "http.response.start", "status": 401, "headers": response_headers})
+        await send({"type": "http.response.body", "body": body})
 
 
 def _build_http_app(
@@ -4332,6 +4374,9 @@ def _build_http_app(
     stateless: bool = False,
     session_timeout: float | None = 3600.0,
     tool_set: str = "both",
+    oauth: bool = False,
+    webhook_secret: str | None = None,
+    schedule: str | None = None,
 ):
     """Build the Starlette ASGI app for the Streamable HTTP transport.
 
@@ -4397,43 +4442,39 @@ def _build_http_app(
             yield
 
     middleware = []
-    if api_key:
-        middleware.append(Middleware(_ApiKeyMiddleware, api_key=api_key))
+    oauth_server = None
+    if oauth:
+        from graphify.cartograph_oauth import OAuthServer, oauth_db_path
 
-    def _console(_request):
-        import html as _html
-        from graphify.paths import graph_root_for
+        oauth_server = OAuthServer(oauth_db_path(), api_key or "")
+    if api_key or oauth_server:
+        public = (
+            "/.well-known/",
+            "/register",
+            "/authorize",
+            "/token",
+        ) if oauth_server else ()
+        if webhook_secret:
+            public = tuple(public) + ("/hooks/github", "/hooks/gitlab")
+        middleware.append(Middleware(
+            _ApiKeyMiddleware,
+            api_key=api_key,
+            oauth=oauth_server,
+            public_prefixes=public,
+            resource_path=path,
+        ))
 
-        gp = Path(graph_path)
-        root = graph_root_for(gp)
-        ready = gp.is_file()
-        size = gp.stat().st_size if ready else 0
-        report = gp.parent / "GRAPH_REPORT.md"
-        graph_html = gp.parent / "graph.html"
-        body = f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Cartograph</title>
-<style>
-  body {{ font: 16px/1.45 system-ui, sans-serif; margin: 2rem auto; max-width: 42rem; color: #1c1917; }}
-  code {{ background: #f5f5f4; padding: 0.1rem 0.3rem; }}
-</style></head><body>
-<h1>Cartograph</h1>
-<p>Self-hosted code graph for MCP clients. Not affiliated with Graphify Labs.
-The graph engine is graphifyy (Apache-2.0).</p>
-<ul>
-  <li>Graph: <code>{_html.escape(str(gp))}</code> ({"ready" if ready else "missing"}, {size} bytes)</li>
-  <li>Repository: <code>{_html.escape(str(root))}</code></li>
-  <li>MCP endpoint: <code>{_html.escape(path)}</code></li>
-  <li>Report on disk: {"yes" if report.is_file() else "no"}</li>
-  <li>Interactive graph.html: {"yes" if graph_html.is_file() else "no"}</li>
-</ul>
-<p>Connect an MCP client to this server. Memory and workspace commands use the
-<code>cartograph</code> CLI. Re-index with <code>graphify update</code> or
-<code>POST /hooks/reindex</code> (requires an API key).</p>
-</body></html>"""
-        return HTMLResponse(body)
+    from graphify.cartograph_http import make_routes
+
+    extra = make_routes(
+        graph_path,
+        oauth=oauth_server,
+        webhook_secret=(webhook_secret or "").strip() or None,
+        mcp_path=path,
+    )
 
     def _reindex(_request):
-        if not api_key:
+        if not api_key and not webhook_secret:
             return JSONResponse(
                 {"error": "webhook requires an API key", "product": "Cartograph"},
                 status_code=403,
@@ -4453,11 +4494,17 @@ The graph engine is graphifyy (Apache-2.0).</p>
         threading.Thread(target=_run, daemon=True).start()
         return JSONResponse({"ok": True, "started": True, "argv": argv, "product": "Cartograph"}, status_code=202)
 
+    if schedule:
+        from graphify.cartograph_schedule import start_scheduler
+        from graphify.paths import graph_root_for
+
+        start_scheduler(schedule, [graph_root_for(Path(graph_path))])
+
     return Starlette(
         routes=[
             Route(path, endpoint=_MCPASGIApp(manager)),
-            Route("/cartograph", endpoint=_console, methods=["GET"]),
             Route("/hooks/reindex", endpoint=_reindex, methods=["POST"]),
+            *extra,
         ],
         middleware=middleware,
         lifespan=lifespan,
@@ -4475,6 +4522,9 @@ def serve_http(
     stateless: bool = False,
     session_timeout: float | None = 3600.0,
     tool_set: str = "both",
+    oauth: bool = False,
+    webhook_secret: str | None = None,
+    schedule: str | None = None,
 ) -> None:
     """Start the MCP server over Streamable HTTP (MCP spec 2025-03-26).
 
@@ -4482,10 +4532,10 @@ def serve_http(
     process can host the graph for a whole team. Clients point their IDE MCP
     config at ``http://<host>:<port><path>`` (default ``/mcp``).
 
-    ``api_key`` (or the ``GRAPHIFY_API_KEY`` env var) enables a simple header
-    check (``Authorization: Bearer <key>`` or ``X-API-Key: <key>``). OAuth is a
-    deliberate follow-up. Binding ``0.0.0.0`` exposes the server beyond
-    localhost — set an api_key when you do.
+    ``api_key`` (or ``CARTOGRAPH_API_KEY`` / ``GRAPHIFY_API_KEY``) enables a header
+    check (``Authorization: Bearer <key>`` or ``X-API-Key``). ``oauth=True`` adds
+    OAuth 2.1 with PKCE; the API key still approves clients and still authorizes
+    requests. Binding ``0.0.0.0`` without a key exposes the graph on the network.
     """
     graph_path = graph_path or _default_graph_json()
     try:
@@ -4508,6 +4558,9 @@ def serve_http(
         stateless=stateless,
         session_timeout=session_timeout,
         tool_set=tool_set,
+        oauth=oauth,
+        webhook_secret=webhook_secret,
+        schedule=schedule,
     )
 
     display_host = f"[{host.strip('[]')}]" if ":" in host else host
@@ -4556,8 +4609,8 @@ def _main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=8080, help="HTTP bind port (default: 8080)")
     parser.add_argument(
         "--api-key",
-        default=os.environ.get("GRAPHIFY_API_KEY"),
-        help="Require this key on the HTTP transport (env: GRAPHIFY_API_KEY)",
+        default=os.environ.get("CARTOGRAPH_API_KEY") or os.environ.get("GRAPHIFY_API_KEY"),
+        help="Require this key on the HTTP transport (env: CARTOGRAPH_API_KEY or GRAPHIFY_API_KEY)",
     )
     parser.add_argument("--path", default="/mcp", help="HTTP mount path (default: /mcp)")
     parser.add_argument(
@@ -4588,6 +4641,19 @@ def _main(argv: list[str] | None = None) -> None:
         default=None,
         help="Register an extra repository (repeatable). Its graph is <path>/graphify-out/graph.json.",
     )
+    parser.add_argument("--oauth", action="store_true", help="Enable OAuth 2.1 (PKCE) beside API-key auth")
+    parser.add_argument(
+        "--webhook-secret",
+        default=os.environ.get("CARTOGRAPH_WEBHOOK_SECRET"),
+        help="HMAC secret for GitHub/GitLab push hooks (env: CARTOGRAPH_WEBHOOK_SECRET)",
+    )
+    parser.add_argument(
+        "--schedule",
+        nargs="?",
+        const=os.environ.get("CARTOGRAPH_SCHEDULE") or "0 6 * * *",
+        default=None,
+        help="Daily refresh cron for workspace repos (default when the flag is present: 0 6 * * *)",
+    )
     args = parser.parse_args(argv)
     graph_path = args.graph_flag or args.graph_path or _default_graph_json()
     if args.repo:
@@ -4608,6 +4674,12 @@ def _main(argv: list[str] | None = None) -> None:
         # callers that wrap serve_http/serve positionally keep working.
         if args.tool_set != "both":
             http_kwargs["tool_set"] = args.tool_set
+        if args.oauth:
+            http_kwargs["oauth"] = True
+        if args.webhook_secret:
+            http_kwargs["webhook_secret"] = args.webhook_secret
+        if args.schedule:
+            http_kwargs["schedule"] = args.schedule
         serve_http(graph_path, **http_kwargs)
     elif args.tool_set != "both":
         serve(graph_path, tool_set=args.tool_set)
