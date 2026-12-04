@@ -79,7 +79,7 @@ def _bridge(graph: nx.Graph, source: str, target: str) -> None:
                 target,
                 relation="calls",
                 confidence="INFERRED",
-                confidence_score=0.6,
+                confidence_score=0.65,
                 cross_repo=True,
                 source_file=data.get("source_file") or "",
                 source_location=data.get("source_location") or "",
