@@ -60,7 +60,7 @@ REPO_SCOPED = frozenset({
     "graphify_callers", "graphify_callees", "graphify_trace", "graphify_file_neighbors",
     "graphify_imports_exports", "graphify_impact", "impact_and_risk", "graphify_tests_for",
     "graphify_expand", "graphify_find_seeds", "graphify_references", "graphify_render_subgraph",
-    "detect_changes", "recall", "remember", "memories_about", "cartograph_check",
+    "detect_changes", "recall", "remember", "memories_about", "cartograph_check", "graphify_similar",
 })
 # Tools that still return a useful answer when graph.json is missing.
 GRAPH_OPTIONAL = frozenset({
@@ -1680,10 +1680,12 @@ def _dispatch_impl(
         if not fragment:
             return _dump({"error": "missing_query", "summary": "Provide a name fragment."})
         if _bool_arg(arguments, "semantic", False):
-            from graphify.cartograph_search import hybrid_hits
+            from graphify.cartograph_ann import semantic_hits
 
-            hits = hybrid_hits(graph, fragment)
+            hits, backend = semantic_hits(graph, fragment, root=root)
             resolved = "semantic" if hits else None
+            for hit in hits:
+                hit["backend"] = backend
         else:
             hits = _fragment_hits(graph, fragment)
             resolved = "exact" if any(hit["match"] == "exact" for hit in hits) else ("fuzzy" if hits else None)
@@ -1974,6 +1976,21 @@ def _dispatch_impl(
         base = str(base).strip() if isinstance(base, str) and base.strip() else None
         return _dump(_cap(detect_changes(graph, root, base=base, include_risk=include_risk), arguments))
 
+    if name == "graphify_similar":
+        from graphify.cartograph_ann import similar_nodes
+
+        resolved = resolve_symbol(graph, _symbol_from(arguments))
+        if resolved.get("error"):
+            return _dump(resolved)
+        hits, backend = similar_nodes(graph, resolved["nid"], root=root)
+        return _dump({
+            "resolved": resolved["resolved"],
+            "target": _node_brief(graph, resolved["nid"]),
+            "similar": hits,
+            "backend": backend,
+            "summary": f"{len(hits)} similar node(s) via {backend}.",
+        })
+
     if name == "cartograph_check":
         from graphify.cartograph_rules import check_graph
 
@@ -2064,7 +2081,7 @@ def hosted_tool_specs() -> list[dict]:
             "Explain Cartograph setup, repositories, tools, or troubleshooting.",
             {"topic": {"type": "string", "enum": ["setup", "plan", "repositories", "tools", "troubleshooting"], "default": "tools"}},
         ),
-        spec("graphify_find", "Find symbols whose name contains a fragment. semantic=true fuses a local n-gram vector.", {"name": symbol, "query": {"type": "string"}, "semantic": {"type": "boolean", "default": False}, "repository_id": repo, "token_budget": budget}),
+        spec("graphify_find", "Find symbols by name. semantic=true fuses an ANN embedding index with lexical rank and degree.", {"name": symbol, "query": {"type": "string"}, "semantic": {"type": "boolean", "default": False}, "repository_id": repo, "token_budget": budget}),
         spec("search", "Search symbols and return their ids. Pair with fetch.", {"query": {"type": "string"}, "repository_id": repo}, ["query"]),
         spec("fetch", "Return one symbol's definition and immediate neighbors by id.", {"id": {"type": "string"}, "repository_id": repo}, ["id"]),
         spec("graphify_node", "Return a symbol's definition, source snippet, and immediate neighbors. Refuses ambiguous names.", {"symbol": symbol, "repository_id": repo, "token_budget": budget}, ["symbol"]),
@@ -2121,6 +2138,12 @@ def hosted_tool_specs() -> list[dict]:
             "detect_changes",
             "Map uncommitted git changes (or a base ref) to symbols and their callers.",
             {"base": {"type": "string", "description": "Git ref to diff against. Omit for uncommitted changes versus HEAD."}, "include_risk": {"type": "boolean", "default": True}, "repository_id": repo},
+        ),
+        spec(
+            "graphify_similar",
+            "Find nodes with similar embeddings to a symbol. Uses the ANN index when a model is installed, otherwise trigram vectors.",
+            {"symbol": symbol, "repository_id": repo},
+            ["symbol"],
         ),
         spec(
             "cartograph_check",
