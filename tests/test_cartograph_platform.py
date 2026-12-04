@@ -13,7 +13,7 @@ import pytest
 from graphify.cartograph import dispatch
 from graphify.cartograph_activity import record_tool_call, redact, session_report
 from graphify.cartograph_ci import impact_markdown
-from graphify.cartograph_city import build_city
+from graphify.cartograph_city import THEMES, build_city, build_scene, theme_risk_distance
 from graphify.cartograph_history import collect_history, write_history
 from graphify.cartograph_hooks import changed_files_from_push, sign_github, verify_github, verify_gitlab
 from graphify.cartograph_install import install_clients
@@ -265,6 +265,32 @@ def test_city_map_has_regions_districts_and_a_reason():
     assert "connections" in city["buildings"][0]["why"]
     assert city["links"]
     assert city["legend"]
+
+
+def test_scene_lays_towers_on_a_grid_inside_rounded_blocks():
+    graph = nx.DiGraph()
+    graph.add_node("a", label="alpha()", source_file="app.py", source_location="L2", community=0)
+    graph.add_node("b", label="beta()", source_file="app.py", source_location="L8", community=0)
+    graph.add_node("c", label="gamma()", source_file="lib.py", source_location="L2", community=1)
+    graph.add_edge("a", "b", relation="calls", confidence="EXTRACTED")
+    scene = build_scene(graph)
+    assert scene["engine"] == "webgl"
+    assert scene["pitch"] > 0
+    assert len(scene["regions"]) == 2
+    assert len(scene["regions"][0]["polygon"]) >= 16
+    same = [item for item in scene["buildings"] if item["file"] == "app.py"]
+    assert len(same) == 2
+    delta = abs(same[0]["x"] - same[1]["x"])
+    assert abs(delta - scene["pitch"]) < 1e-6
+    gap = abs(scene["regions"][0]["x"] - scene["regions"][1]["x"])
+    gap = max(gap, abs(scene["regions"][0]["z"] - scene["regions"][1]["z"]))
+    assert gap > scene["street"]
+
+
+def test_theme_risk_colors_stay_distinct_for_every_kind_of_color_vision():
+    assert set(THEMES) == {"midnight", "blueprint", "daylight"}
+    for theme_id in THEMES:
+        assert theme_risk_distance(theme_id) >= 0.15, theme_id
 
 
 def test_hnsw_recall_matches_brute_force():
