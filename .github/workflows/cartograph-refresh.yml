@@ -1,0 +1,23 @@
+name: Cartograph daily refresh
+
+# Runs in GitHub Actions, so the graph stays fresh when no laptop is on.
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      pages:
+        description: Deploy the static city-map console to GitHub Pages
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  refresh:
+    uses: ./.github/workflows/cartograph-refresh-reusable.yml
+    with:
+      pages: ${{ github.event_name == 'workflow_dispatch' && inputs.pages }}

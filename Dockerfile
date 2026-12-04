@@ -1,25 +1,17 @@
-# graphify MCP server as a shared HTTP service (issue #1143).
-#
-# Build:  docker build -t graphify .
-# Run:    docker run -p 8080:8080 -v "$(pwd)/graphify-out:/data" graphify \
-#             /data/graph.json --transport http --host 0.0.0.0 --api-key "$SECRET"
-#
-# Builds from source so the image includes the Streamable HTTP transport even
-# before it lands on PyPI. The graph.json is mounted at runtime (-v), never
-# baked into the image.
-FROM python:3.12-slim
+FROM python:3.12-slim-bookworm
 
-WORKDIR /app
-COPY . /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
 
-# The [mcp] extra pulls mcp + starlette + uvicorn, which the HTTP transport needs.
-RUN pip install --no-cache-dir ".[mcp]"
-
-# Run as a non-root user — the server is network-exposed.
-RUN useradd --create-home --uid 10001 graphify
-USER graphify
+WORKDIR /opt/cartograph
+COPY . .
+RUN pip install --no-cache-dir '.[mcp]'
 
 EXPOSE 8080
-
-ENTRYPOINT ["python", "-m", "graphify.serve"]
-CMD ["/data/graph.json", "--transport", "http", "--host", "0.0.0.0", "--port", "8080"]
+ENV CARTOGRAPH_SCHEDULE="0 6 * * *"
+# Set CARTOGRAPH_API_KEY before binding a non-loopback host.
+# --oauth keeps API-key auth and adds OAuth 2.1 with PKCE.
+# --schedule pulls and re-indexes once a day inside the container.
+ENTRYPOINT ["python", "-m", "graphify.cartograph"]
+CMD ["serve", "--transport", "http", "--host", "0.0.0.0", "--port", "8080", "--oauth", "--schedule"]

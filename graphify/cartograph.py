@@ -60,7 +60,7 @@ REPO_SCOPED = frozenset({
     "graphify_callers", "graphify_callees", "graphify_trace", "graphify_file_neighbors",
     "graphify_imports_exports", "graphify_impact", "impact_and_risk", "graphify_tests_for",
     "graphify_expand", "graphify_find_seeds", "graphify_references", "graphify_render_subgraph",
-    "detect_changes", "recall", "remember", "memories_about",
+    "detect_changes", "recall", "remember", "memories_about", "cartograph_check",
 })
 # Tools that still return a useful answer when graph.json is missing.
 GRAPH_OPTIONAL = frozenset({
@@ -417,7 +417,7 @@ def list_repositories_payload(
             "path": None,
             "kind": "workspace",
             "index_status": "virtual",
-            "summary": "Combined workspace view. Pass repository_id to query one repo; no merged graph is stored.",
+            "summary": "Combined workspace graph. Omit repository_id to query every repo; pass one to stay inside a single graph.",
         })
     summary = f"{len([r for r in repos if r.get('kind') == 'repo'])} repository(ies)."
     return {"repositories": repos, "summary": summary}
@@ -1106,17 +1106,48 @@ def _group_impact(records: list[dict]) -> list[dict]:
     return files
 
 
+def _coverage_index(graph) -> dict:
+    cached = graph.graph.get("_cartograph_coverage")
+    if cached and cached[0] == graph.number_of_nodes():
+        return cached[1]
+    from graphify.paths import _is_test_path
+
+    covered: set[str] = set()
+    names: dict[str, list[str]] = {}
+    labels: list[str] = []
+    for nid, data in graph.nodes(data=True):
+        source = str(data.get("source_file") or "")
+        bare = str(data.get("label") or "").removesuffix("()").casefold()
+        if source and not _is_file_node(graph, nid) and len(bare) >= 4:
+            names.setdefault(source, []).append(bare)
+        if _is_test_path(source) or _is_test_node(graph, nid):
+            if bare:
+                labels.append(bare)
+            if source:
+                covered.add(source)
+            if graph.is_directed():
+                for dst in graph.successors(nid):
+                    other = graph.nodes[dst].get("source_file")
+                    if other:
+                        covered.add(str(other))
+    blob = "\n".join(labels)
+    payload = {"covered": covered, "names": names, "blob": blob}
+    graph.graph["_cartograph_coverage"] = (graph.number_of_nodes(), payload)
+    return payload
+
+
 def _file_has_tests(graph, source_file: str) -> bool:
     if not source_file:
         return False
-    symbols = [
-        nid for nid, data in graph.nodes(data=True)
-        if str(data.get("source_file") or "") == source_file and not _is_file_node(graph, nid)
-    ]
-    for nid in symbols:
-        if _tests_for_node(graph, nid):
-            return True
-    return False
+    from graphify.paths import _is_test_path
+
+    if _is_test_path(source_file):
+        return True
+    index = _coverage_index(graph)
+    if source_file in index["covered"]:
+        return True
+    blob = index["blob"]
+    return any(name in blob for name in index["names"].get(source_file, ()))
 
 
 def _risk(graph, inbound: list[dict]) -> dict:
@@ -1499,7 +1530,9 @@ def _help(topic: str) -> dict:
     return {"topic": topic, "help": pages[topic], "summary": pages[topic]}
 
 
-def graph_stats_json(graph, n_communities: int) -> str:
+def graph_stats_json(graph, n_communities: int, root: Path | None = None) -> str:
+    from graphify.cartograph_schedule import read_refresh_stamp
+
     confs = [_confidence(data) for _s, _t, data in graph.edges(data=True)]
     total = len(confs) or 1
     files: set[str] = set()
@@ -1528,6 +1561,7 @@ def graph_stats_json(graph, n_communities: int) -> str:
             "AMBIGUOUS": round(confs.count("AMBIGUOUS") / total * 100),
         },
         "summary": f"{graph.number_of_nodes()} nodes, {graph.number_of_edges()} edges.",
+        "last_refresh": (read_refresh_stamp(root) or {}).get("last_refresh"),
     })
 
 
@@ -1574,7 +1608,7 @@ def _cap(payload: dict, arguments: dict) -> dict:
     return payload
 
 
-def dispatch(
+def _dispatch_impl(
     name: str,
     arguments: dict,
     graph,
@@ -1588,15 +1622,19 @@ def dispatch(
         ready = bool(loaded and graph is not None)
         nodes = graph.number_of_nodes() if ready else 0
         edges = graph.number_of_edges() if ready else 0
+        from graphify.cartograph_schedule import read_refresh_stamp
+
+        stamp = read_refresh_stamp(root)
         return _dump({
             "ready": ready,
             "graph_path": graph_path,
             "repository": str(root) if root else None,
             "nodes": nodes,
             "edges": edges,
+            "last_refresh": None if stamp is None else stamp.get("last_refresh"),
             "next_step": None if ready else "graphify extract .",
             "summary": "Graph is loaded." if ready else "Graph is not loaded yet.",
-            "auth": "API key via --api-key. OAuth is not implemented.",
+            "auth": "API key, or OAuth 2.1 with PKCE when the server is started with --oauth.",
         })
     if name == "graphify_help":
         return _dump(_help(str(arguments.get("topic") or "tools")))
@@ -1641,16 +1679,22 @@ def dispatch(
         fragment = str(arguments.get("query") or arguments.get("name") or arguments.get("fragment") or "").strip()
         if not fragment:
             return _dump({"error": "missing_query", "summary": "Provide a name fragment."})
-        hits = _fragment_hits(graph, fragment)
-        resolved = "exact" if any(hit["match"] == "exact" for hit in hits) else ("fuzzy" if hits else None)
-        if not hits:
-            fuzzy = _fuzzy_symbol(graph, fragment)
-            if fuzzy and fuzzy.get("nid"):
-                hits = [_node_brief(graph, fuzzy["nid"])]
-                hits[0]["match"] = fuzzy["resolved"]
-                resolved = fuzzy["resolved"]
-            elif fuzzy and fuzzy.get("error") == "ambiguous":
-                return _dump(fuzzy)
+        if _bool_arg(arguments, "semantic", False):
+            from graphify.cartograph_search import hybrid_hits
+
+            hits = hybrid_hits(graph, fragment)
+            resolved = "semantic" if hits else None
+        else:
+            hits = _fragment_hits(graph, fragment)
+            resolved = "exact" if any(hit["match"] == "exact" for hit in hits) else ("fuzzy" if hits else None)
+            if not hits:
+                fuzzy = _fuzzy_symbol(graph, fragment)
+                if fuzzy and fuzzy.get("nid"):
+                    hits = [_node_brief(graph, fuzzy["nid"])]
+                    hits[0]["match"] = fuzzy["resolved"]
+                    resolved = fuzzy["resolved"]
+                elif fuzzy and fuzzy.get("error") == "ambiguous":
+                    return _dump(fuzzy)
         payload = {
             "matches": hits[:50],
             "ids": [hit["id"] for hit in hits[:50]],
@@ -1767,6 +1811,8 @@ def dispatch(
             depth=depth,
         )
         payload["resolved"] = resolved["resolved"]
+        if include_risk:
+            _apply_history_risk(payload, root)
         return _dump(_cap(payload, arguments))
 
     if name == "graphify_trace":
@@ -1928,7 +1974,51 @@ def dispatch(
         base = str(base).strip() if isinstance(base, str) and base.strip() else None
         return _dump(_cap(detect_changes(graph, root, base=base, include_risk=include_risk), arguments))
 
+    if name == "cartograph_check":
+        from graphify.cartograph_rules import check_graph
+
+        return _dump(check_graph(graph, root))
+
     return _dump({"error": "unknown_tool", "summary": f"Unknown tool {name}."})
+
+
+def dispatch(
+    name: str,
+    arguments: dict,
+    graph,
+    *,
+    graph_path: str | None,
+    root: Path | None,
+    loaded: bool,
+) -> str:
+    import time as _time
+
+    started = _time.perf_counter()
+    text = _dispatch_impl(
+        name, arguments, graph, graph_path=graph_path, root=root, loaded=loaded,
+    )
+    try:
+        from graphify.cartograph_activity import record_tool_call
+
+        record_tool_call(name, arguments, text, (_time.perf_counter() - started) * 1000)
+    except Exception:
+        pass
+    return text
+
+
+def _apply_history_risk(payload: dict, root: Path | None) -> None:
+    from graphify.cartograph_history import file_signal, read_history
+
+    history = read_history(root)
+    if not history:
+        return
+    for item in payload.get("hotspot_files") or []:
+        signal = file_signal(history, str(item.get("src") or ""))
+        item["churn"] = signal["churn"]
+        item["owner"] = signal["owner"]
+        item["co_change"] = signal["co_change"]
+        if signal["churn"]:
+            item["score"] = round(float(item.get("score") or 0) * (1 + signal["churn"] / 40.0), 4)
 
 
 def _as_str_list(raw: Any) -> list[str] | None:
@@ -1974,7 +2064,7 @@ def hosted_tool_specs() -> list[dict]:
             "Explain Cartograph setup, repositories, tools, or troubleshooting.",
             {"topic": {"type": "string", "enum": ["setup", "plan", "repositories", "tools", "troubleshooting"], "default": "tools"}},
         ),
-        spec("graphify_find", "Find symbols whose name contains a fragment.", {"name": symbol, "query": {"type": "string"}, "repository_id": repo, "token_budget": budget}),
+        spec("graphify_find", "Find symbols whose name contains a fragment. semantic=true fuses a local n-gram vector.", {"name": symbol, "query": {"type": "string"}, "semantic": {"type": "boolean", "default": False}, "repository_id": repo, "token_budget": budget}),
         spec("search", "Search symbols and return their ids. Pair with fetch.", {"query": {"type": "string"}, "repository_id": repo}, ["query"]),
         spec("fetch", "Return one symbol's definition and immediate neighbors by id.", {"id": {"type": "string"}, "repository_id": repo}, ["id"]),
         spec("graphify_node", "Return a symbol's definition, source snippet, and immediate neighbors. Refuses ambiguous names.", {"symbol": symbol, "repository_id": repo, "token_budget": budget}, ["symbol"]),
@@ -2032,6 +2122,11 @@ def hosted_tool_specs() -> list[dict]:
             "Map uncommitted git changes (or a base ref) to symbols and their callers.",
             {"base": {"type": "string", "description": "Git ref to diff against. Omit for uncommitted changes versus HEAD."}, "include_risk": {"type": "boolean", "default": True}, "repository_id": repo},
         ),
+        spec(
+            "cartograph_check",
+            "Check architecture boundary rules, import cycles, and dead-code candidates.",
+            {"repository_id": repo},
+        ),
     ]
 
 
@@ -2044,6 +2139,15 @@ def main(argv: list[str] | None = None) -> None:
         return
     command, rest = argv[0], argv[1:]
     if command == "serve":
+        rest = list(rest)
+        if "--from-remote" in rest:
+            index = rest.index("--from-remote")
+            spec = rest[index + 1]
+            rest = rest[:index] + rest[index + 2:]
+            from graphify.cartograph_remote import fetch_remote_graph
+
+            graph = fetch_remote_graph(spec)
+            rest = ["--graph", str(graph), *rest]
         from graphify.serve import _main
         _main(rest)
         return
@@ -2059,6 +2163,29 @@ def main(argv: list[str] | None = None) -> None:
     if command == "memory":
         _cli_memory(rest)
         return
+    if command == "install":
+        _cli_install(rest)
+        return
+    if command == "refresh":
+        _cli_refresh(rest)
+        return
+    if command == "check":
+        _cli_check(rest)
+        return
+    if command == "pr-impact":
+        _cli_pr(rest)
+        return
+    if command == "benchmark":
+        from graphify.cartograph_search import benchmark
+
+        size = int(rest[0]) if rest else 2000
+        print(json.dumps(benchmark(size), indent=2))
+        return
+    if command == "watch":
+        from graphify.watch import watch
+
+        watch(Path(rest[0] if rest else "."))
+        return
     print(_cli_help())
     raise SystemExit(2)
 
@@ -2068,7 +2195,13 @@ def _cli_help() -> str:
 Cartograph — self-hosted code graph for MCP clients.
 Unaffiliated with Graphify Labs. Engine: graphifyy (Apache-2.0).
 
-  cartograph serve [--transport stdio|http] [--api-key KEY] [--repo PATH]
+  cartograph serve [--transport stdio|http] [--api-key KEY] [--oauth] [--schedule] [--from-remote SPEC]
+  cartograph install claude|cursor|codex|all [--repo PATH]
+  cartograph refresh [--dry-run] [--out DIR] [--repo PATH]
+  cartograph check [--repo PATH]
+  cartograph pr-impact FILE [FILE ...] [--repo PATH]
+  cartograph benchmark [N]
+  cartograph watch [PATH]
   cartograph repos list|add PATH|remove PATH
   cartograph workspace list|use HANDLE
   cartograph memory add TEXT [--repo PATH]
@@ -2114,6 +2247,63 @@ def _cli_workspace(rest: list[str]) -> None:
     raise SystemExit(2)
 
 
+def _cli_install(rest: list[str]) -> None:
+    from graphify.cartograph_install import install_clients
+
+    root, rest = _cli_repo(rest)
+    clients = rest or ["all"]
+    if clients == ["all"]:
+        clients = ["claude", "cursor", "codex"]
+    graph = root / "graphify-out" / "graph.json"
+    print(json.dumps({"wrote": install_clients(root, graph, clients)}, indent=2))
+
+
+def _cli_refresh(rest: list[str]) -> None:
+    from graphify.cartograph_console import export_static
+    from graphify.cartograph_schedule import refresh_repository
+
+    root, rest = _cli_repo(rest)
+    dry = "--dry-run" in rest
+    out = None
+    if "--out" in rest:
+        out = Path(rest[rest.index("--out") + 1])
+    result = refresh_repository(root, pull="--no-pull" not in rest, reindex=True, dry_run=dry)
+    if not dry and out is not None:
+        from graphify.serve import _load_graph
+
+        graph_path = root / "graphify-out" / "graph.json"
+        graph = _load_graph(str(graph_path)) if graph_path.is_file() else None
+        if graph is not None:
+            from graphify.cartograph_history import read_history
+
+            export_static(graph, root, out, history=read_history(root))
+            result["exported"] = str(out)
+    print(json.dumps(result, indent=2))
+
+
+def _cli_check(rest: list[str]) -> None:
+    from graphify.cartograph_rules import check_graph
+    from graphify.serve import _load_graph
+
+    root, _rest = _cli_repo(rest)
+    graph_path = root / "graphify-out" / "graph.json"
+    graph = _load_graph(str(graph_path)) if graph_path.is_file() else None
+    report = check_graph(graph, root)
+    print(json.dumps(report, indent=2))
+    if not report["ok"]:
+        raise SystemExit(1)
+
+
+def _cli_pr(rest: list[str]) -> None:
+    from graphify.cartograph_ci import impact_markdown
+    from graphify.serve import _load_graph
+
+    root, files = _cli_repo(rest)
+    graph_path = root / "graphify-out" / "graph.json"
+    graph = _load_graph(str(graph_path)) if graph_path.is_file() else None
+    print(impact_markdown(graph, [item for item in files if not item.startswith("-")], root=root))
+
+
 def _cli_memory(rest: list[str]) -> None:
     root, rest = _cli_repo(rest)
     if not rest:
@@ -2137,3 +2327,7 @@ def _cli_memory(rest: list[str]) -> None:
         return
     print(_cli_help())
     raise SystemExit(2)
+
+
+if __name__ == "__main__":
+    main()
