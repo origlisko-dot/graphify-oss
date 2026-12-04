@@ -1,5 +1,12 @@
+<h1 align="center">Cartograph</h1>
+
+<p align="center"><b>A free, self-hosted code graph for MCP clients.</b><br/>
+Not affiliated with Graphify Labs. This repository is the Apache-2.0 graphifyy
+engine (originally Graphify-Labs/graphify) plus the Cartograph MCP surface, so
+Claude Code, Cursor, and Codex can use your own server the way they use a hosted code graph.</p>
+
 <p align="center">
-  <a href="https://graphify.com"><img src="https://raw.githubusercontent.com/Graphify-Labs/graphify/v8/docs/graphify-logo.png" width="360" height="189" alt="Graphify"/></a>
+  <a href="https://graphify.com"><img src="https://raw.githubusercontent.com/Graphify-Labs/graphify/v8/docs/graphify-logo.png" width="360" height="189" alt="Upstream graphifyy engine"/></a>
 </p>
 
 <p align="center"><b>Website:</b> <a href="https://graphify.com">graphify.com</a> &nbsp;&middot;&nbsp; <b>Docs:</b> <a href="https://docs.graphify.com">docs.graphify.com</a></p>
@@ -92,6 +99,109 @@ incompatible format changes, plus `graph.graphify_version` identifying the
 Graphify release that produced it.
 
 **One install, any assistant, any OS.** Claude Code, Cursor, Codex, Gemini CLI, GitHub Copilot, and 20+ more, on macOS, Linux, and Windows: [pick your platform](#install).
+
+---
+
+## Cartograph: self-hosted MCP
+
+Cartograph is the name of the MCP server in this fork. It keeps the `graphify` CLI and the `graphifyy` package so existing installs and tests keep working, and it adds the tool names a hosted code-graph client already calls: `graphify_find`, `graphify_callers`, `graphify_impact`, `recall`, `remember`, and the rest listed below. Point the client at Cartograph instead of a hosted endpoint.
+
+Index the repo once (the engine already does this):
+
+```bash
+uv tool install -e .          # or: pip install -e ".[mcp]"
+graphify extract .            # writes graphify-out/graph.json
+```
+
+Stdio (one developer, one repo):
+
+```bash
+graphify-mcp --graph graphify-out/graph.json
+# same server, Cartograph CLI:
+cartograph serve --graph graphify-out/graph.json
+```
+
+Streamable HTTP for a shared or remote client. The API key is required if you bind beyond localhost. OAuth is not implemented; send `Authorization: Bearer <key>` or `X-API-Key`.
+
+```bash
+cartograph serve --transport http --host 127.0.0.1 --port 8080 --api-key "$CARTOGRAPH_API_KEY"
+```
+
+A one-page console is at `http://127.0.0.1:8080/cartograph`. `POST /hooks/reindex` (same API key, or header `X-Cartograph-Dry-Run: 1` to preview) runs `graphify update` on the repo. `graphify watch .` still rebuilds on local edits.
+
+**Claude Code** (`.mcp.json` in the project, or `~/.claude.json`):
+
+```json
+{
+  "mcpServers": {
+    "cartograph": {
+      "command": "graphify-mcp",
+      "args": ["--graph", "/absolute/path/to/repo/graphify-out/graph.json"]
+    }
+  }
+}
+```
+
+HTTP variant:
+
+```json
+{
+  "mcpServers": {
+    "cartograph": {
+      "type": "http",
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": {"Authorization": "Bearer YOUR_KEY"}
+    }
+  }
+}
+```
+
+**Cursor** (`.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "cartograph": {
+      "command": "graphify-mcp",
+      "args": ["--graph", "/absolute/path/to/repo/graphify-out/graph.json"]
+    }
+  }
+}
+```
+
+For HTTP, use `"url": "http://127.0.0.1:8080/mcp"` and `"headers": {"Authorization": "Bearer YOUR_KEY"}` instead of `command`.
+
+**Codex** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.cartograph]
+command = "graphify-mcp"
+args = ["--graph", "/absolute/path/to/repo/graphify-out/graph.json"]
+```
+
+HTTP in Codex:
+
+```toml
+[mcp_servers.cartograph]
+url = "http://127.0.0.1:8080/mcp"
+http_headers = { Authorization = "Bearer YOUR_KEY" }
+```
+
+Restart the client after saving the config. Ask it to call `graphify_find` or `query_graph`. Local tool names (`get_node`, `affected`, `shortest_path`, …) stay available beside the hosted names.
+
+More than one repo: `cartograph repos add /path/to/other` (or `cartograph serve --repo /path/to/other`). Tools then need `repository_id` (directory name, `owner/name`, id, or path). `cartograph workspace use NAME` switches the active group.
+
+Notes about the repo:
+
+```bash
+cartograph memory add "format_name owns display trimming" --repo .
+cartograph memory keep <id>
+cartograph memory recall "display trimming"
+```
+
+`remember` stores a suggestion until `memory keep`. `recall` and `memories_about` read them back and flag a note stale when an anchored file has changed.
+
+What this server does not do: LLM pull-request review, formal verification, billing, or OAuth. Incremental rebuilds use the existing `graphify update` / `graphify watch` commands and the reindex hook above.
 
 ---
 
