@@ -6,3 +6,12 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 Portions of this software were contributed under the MIT License prior to the
 relicensing and remain available under those terms. The original MIT license
 text is retained in LICENSE-MIT.
+
+Cartograph
+Copyright 2026 Cartograph contributors.
+
+This distribution adds Cartograph, a self-hosted MCP server that exposes a
+hosted-Graphify-compatible tool surface (memory, workspaces, impact, linked
+tests) on the graphifyy engine above. Cartograph is not affiliated with
+Graphify Labs. The graphifyy package name, the graphify CLI, and the original
+copyright notices are unchanged.

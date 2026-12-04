@@ -3300,7 +3300,7 @@ def _neighbor_lines(G: nx.Graph, nid: str, rel_filter: str = "") -> list[str]:
     return lines
 
 
-def _build_server(graph_path: str):
+def _build_server(graph_path: str, *, tool_set: str = "both"):
     """Build the configured low-level MCP Server (shared by every transport).
 
     All graph query tools and resources are registered here over a single
@@ -3390,6 +3390,16 @@ def _build_server(graph_path: str):
     # bound to the Server at the END of this function in a version-aware way:
     # mcp 1.x exposes the @server.list_tools()/... decorator API, mcp 2.x
     # replaced it with on_list_tools=/... constructor callbacks.
+    import inspect as _inspect
+
+    _ann_params = _inspect.signature(types.Tool).parameters
+    _ann_var = any(p.kind is _inspect.Parameter.VAR_KEYWORD for p in _ann_params.values())
+    if _ann_var or "annotations" in _ann_params:
+        def _tool_annotations(read_only: bool):
+            return {"readOnlyHint": read_only, "destructiveHint": not read_only, "openWorldHint": False}
+    else:
+        _tool_annotations = None
+
     async def list_tools() -> list[types.Tool]:
         _tools = [
             types.Tool(
@@ -3593,8 +3603,28 @@ def _build_server(graph_path: str):
                 },
             ),
         ]
+        # Cartograph hosted tool names. Local names above stay registered so
+        # existing prompts keep working. ``tool_set=local`` hides the hosted
+        # names; ``hosted`` hides local-only names. Default is both.
+        if tool_set != "local":
+            from graphify.cartograph import hosted_tool_specs
+
+            for _spec in hosted_tool_specs():
+                _schema = json.loads(json.dumps(_spec["inputSchema"]))
+                _kwargs = {
+                    "name": _spec["name"],
+                    "description": _spec["description"],
+                    "inputSchema": _schema,
+                }
+                if _tool_annotations is not None:
+                    _kwargs["annotations"] = _tool_annotations(_spec["read_only"])
+                try:
+                    _tools.append(types.Tool(**_kwargs))
+                except (TypeError, ValueError):
+                    _kwargs.pop("annotations", None)
+                    _tools.append(types.Tool(**_kwargs))
         # Multi-project support: every tool accepts an optional project_path.
-        # Injected here (rather than repeated in 11 literal schemas) so the set
+        # Injected here (rather than repeated in literal schemas) so the set
         # stays in lockstep as tools are added. Omitting it keeps the historical
         # single-graph behaviour, so this is purely additive for existing callers.
         for _t in _tools:
@@ -3603,7 +3633,8 @@ def _build_server(graph_path: str):
             _schema = getattr(_t, "inputSchema", None)
             if _schema is None:
                 _schema = _t.input_schema
-            _schema.setdefault("properties", {})["project_path"] = {
+            _props = _schema.setdefault("properties", {})
+            _props["project_path"] = {
                 "type": "string",
                 "description": (
                     "Absolute path to a project directory containing "
@@ -3611,11 +3642,26 @@ def _build_server(graph_path: str):
                     "this server was started with."
                 ),
             }
+            _props.setdefault("repository_id", {
+                "type": "string",
+                "description": (
+                    "Repository name, owner/name, id, or path. Optional when the "
+                    "workspace has a single repository."
+                ),
+            })
+        if tool_set == "hosted":
+            from graphify.cartograph import LOCAL_ONLY_TOOLS
+
+            _tools = [t for t in _tools if t.name not in LOCAL_ONLY_TOOLS]
         return _tools
 
     def _tool_query_graph(arguments: dict) -> str:
         import time as _time
         from graphify import querylog
+        # Hosted clients pass ``budget`` and ``skeleton``. The traversal already
+        # returns structure rather than file bodies, so skeleton is accepted as-is.
+        if arguments.get("token_budget") is None and arguments.get("budget") is not None:
+            arguments["token_budget"] = arguments["budget"]
         question = arguments["question"]
         mode = arguments.get("mode") or "bfs"
         depth, err = _safe_int_arg(arguments, "depth", 3, min_val=1, max_val=6)
@@ -3836,10 +3882,10 @@ def _build_server(graph_path: str):
         lines += [f"  {i}. {n['label']} - {n['degree']} edges" for i, n in enumerate(nodes, 1)]
         return "\n".join(lines)
 
-    def _tool_graph_stats(_: dict) -> str:
+    def _tool_graph_stats(arguments: dict) -> str:
         confs = [d.get("confidence", "EXTRACTED") for _, _, d in G.edges(data=True)]
         total = len(confs) or 1
-        return (
+        text = (
             f"Nodes: {G.number_of_nodes()}\n"
             f"Edges: {G.number_of_edges()}\n"
             f"Communities: {len(communities)}\n"
@@ -3848,6 +3894,10 @@ def _build_server(graph_path: str):
             f"AMBIGUOUS: {round(confs.count('AMBIGUOUS')/total*100)}%\n"
             f"{_build_commit_line()}"
         )
+        if str(arguments.get("format") or "").lower() == "json":
+            from graphify.cartograph import graph_stats_json
+            return graph_stats_json(G, len(communities))
+        return text
 
     def _build_commit_line() -> str:
         """Which commit the graph was built from, and whether HEAD has moved on.
@@ -3986,6 +4036,34 @@ def _build_server(graph_path: str):
         "triage_prs": _tool_triage_prs,
     }
 
+    def _hosted_tool(tool_name: str):
+        def _run(arguments: dict) -> str:
+            from graphify.cartograph import dispatch as _cartograph_dispatch
+            from graphify.paths import graph_root_for as _graph_root_for
+
+            if G is not None:
+                root = _graph_root()
+                loaded = True
+                gpath = str(active_graph_path)
+            else:
+                root = _graph_root_for(Path(_default_graph_path))
+                loaded = False
+                gpath = _default_graph_path
+            return _cartograph_dispatch(
+                tool_name,
+                arguments,
+                G,
+                graph_path=gpath,
+                root=root,
+                loaded=loaded,
+            )
+        return _run
+
+    from graphify.cartograph import hosted_tool_specs as _hosted_specs
+
+    for _spec in _hosted_specs():
+        _handlers[_spec["name"]] = _hosted_tool(_spec["name"])
+
     def _load_community_labels() -> dict[int, str]:
         labels_path = Path(active_graph_path).parent / ".graphify_labels.json"
         if labels_path.exists():
@@ -4060,14 +4138,43 @@ def _build_server(graph_path: str):
         raise ValueError(f"Unknown resource: {uri_str}")
 
     async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
+        nonlocal G, communities
         arguments = dict(arguments or {})
         project_path = arguments.pop("project_path", None)
+        repository_id = arguments.pop("repository_id", None)
+        from graphify.cartograph import (
+            GRAPH_OPTIONAL,
+            REPO_SCOPED,
+            repository_required_message,
+            resolve_repository,
+        )
+        from graphify.paths import graph_root_for as _root_for
+
+        default_root = _root_for(Path(_default_graph_path))
+        if isinstance(repository_id, str) and repository_id.strip() and not project_path:
+            project_path, repo_err = resolve_repository(repository_id, default_root)
+            if repo_err:
+                return [types.TextContent(type="text", text=repo_err)]
+        elif (
+            name in REPO_SCOPED
+            and not project_path
+            and not (isinstance(repository_id, str) and repository_id.strip())
+        ):
+            required = repository_required_message(default_root)
+            if required:
+                return [types.TextContent(type="text", text=required)]
         handler = _handlers.get(name)
         if not handler:
             return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
+        optional = name in GRAPH_OPTIONAL
         try:
-            await _warm_graph(project_path)
-            _select_graph(project_path)  # bind G/communities to the target graph
+            try:
+                await _warm_graph(project_path)
+                _select_graph(project_path)  # bind G/communities to the target graph
+            except (FileNotFoundError, RuntimeError):
+                if not optional:
+                    raise
+                G, communities = None, {}
             return [types.TextContent(type="text", text=handler(arguments))]
         except ToolError:
             # A handler-signalled error: propagate so the result is marked
@@ -4077,10 +4184,20 @@ def _build_server(graph_path: str):
         except Exception as exc:
             return [types.TextContent(type="text", text=f"Error executing {name}: {exc}")]
 
+    def _new_server(**extra):
+        import inspect
+        from graphify.cartograph import INSTRUCTIONS
+
+        params = inspect.signature(Server).parameters
+        accepts = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts or "instructions" in params:
+            extra["instructions"] = INSTRUCTIONS
+        return Server("graphify", **extra)
+
     if hasattr(Server, "list_tools"):
         # mcp 1.x: decorator-based registration. The SDK wraps the raw returns
         # (list[Tool] -> ListToolsResult, str -> resource contents) itself.
-        server = Server("graphify")
+        server = _new_server()
         server.list_tools()(list_tools)
         server.call_tool()(call_tool)
         server.list_resources()(list_resources)
@@ -4117,8 +4234,7 @@ def _build_server(graph_path: str):
             _version = _pkg_version("graphifyy")
         except Exception:
             _version = "0"
-        server = Server(
-            "graphify",
+        server = _new_server(
             version=_version,
             on_list_tools=_on_list_tools,
             on_call_tool=_on_call_tool,
@@ -4129,7 +4245,7 @@ def _build_server(graph_path: str):
     return server
 
 
-def serve(graph_path: str | None = None) -> None:
+def serve(graph_path: str | None = None, *, tool_set: str = "both") -> None:
     """Start the MCP server over stdio (the default, per-developer transport)."""
     graph_path = graph_path or _default_graph_json()
     try:
@@ -4138,7 +4254,7 @@ def serve(graph_path: str | None = None) -> None:
         raise ImportError('mcp not installed. Run: pip install "graphifyy[mcp]"') from e
     import asyncio
 
-    server = _build_server(graph_path)
+    server = _build_server(graph_path, tool_set=tool_set)
 
     async def main() -> None:
         async with stdio_server() as streams:
@@ -4215,6 +4331,7 @@ def _build_http_app(
     json_response: bool = False,
     stateless: bool = False,
     session_timeout: float | None = 3600.0,
+    tool_set: str = "both",
 ):
     """Build the Starlette ASGI app for the Streamable HTTP transport.
 
@@ -4231,6 +4348,7 @@ def _build_http_app(
 
         from starlette.applications import Starlette
         from starlette.middleware import Middleware
+        from starlette.responses import HTMLResponse, JSONResponse
         from starlette.routing import Route
 
         from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -4245,7 +4363,7 @@ def _build_http_app(
     # mistaken for "auth on" — normalize it to None so the gate is unambiguous.
     api_key = (api_key or "").strip() or None
 
-    server = _build_server(graph_path)
+    server = _build_server(graph_path, tool_set=tool_set)
 
     # DNS-rebinding protection. When the operator binds a wildcard address they
     # are intentionally exposing the server, so accept any Host header; for a
@@ -4282,8 +4400,65 @@ def _build_http_app(
     if api_key:
         middleware.append(Middleware(_ApiKeyMiddleware, api_key=api_key))
 
+    def _console(_request):
+        import html as _html
+        from graphify.paths import graph_root_for
+
+        gp = Path(graph_path)
+        root = graph_root_for(gp)
+        ready = gp.is_file()
+        size = gp.stat().st_size if ready else 0
+        report = gp.parent / "GRAPH_REPORT.md"
+        graph_html = gp.parent / "graph.html"
+        body = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Cartograph</title>
+<style>
+  body {{ font: 16px/1.45 system-ui, sans-serif; margin: 2rem auto; max-width: 42rem; color: #1c1917; }}
+  code {{ background: #f5f5f4; padding: 0.1rem 0.3rem; }}
+</style></head><body>
+<h1>Cartograph</h1>
+<p>Self-hosted code graph for MCP clients. Not affiliated with Graphify Labs.
+The graph engine is graphifyy (Apache-2.0).</p>
+<ul>
+  <li>Graph: <code>{_html.escape(str(gp))}</code> ({"ready" if ready else "missing"}, {size} bytes)</li>
+  <li>Repository: <code>{_html.escape(str(root))}</code></li>
+  <li>MCP endpoint: <code>{_html.escape(path)}</code></li>
+  <li>Report on disk: {"yes" if report.is_file() else "no"}</li>
+  <li>Interactive graph.html: {"yes" if graph_html.is_file() else "no"}</li>
+</ul>
+<p>Connect an MCP client to this server. Memory and workspace commands use the
+<code>cartograph</code> CLI. Re-index with <code>graphify update</code> or
+<code>POST /hooks/reindex</code> (requires an API key).</p>
+</body></html>"""
+        return HTMLResponse(body)
+
+    def _reindex(_request):
+        if not api_key:
+            return JSONResponse(
+                {"error": "webhook requires an API key", "product": "Cartograph"},
+                status_code=403,
+            )
+        from graphify.paths import graph_root_for
+
+        root = graph_root_for(Path(graph_path))
+        argv = [sys.executable, "-m", "graphify", "update", str(root)]
+        dry = _request.headers.get("x-cartograph-dry-run", "") == "1"
+        if dry:
+            return JSONResponse({"ok": True, "dry_run": True, "argv": argv, "product": "Cartograph"})
+
+        def _run() -> None:
+            import subprocess
+            subprocess.run(argv, check=False)
+
+        threading.Thread(target=_run, daemon=True).start()
+        return JSONResponse({"ok": True, "started": True, "argv": argv, "product": "Cartograph"}, status_code=202)
+
     return Starlette(
-        routes=[Route(path, endpoint=_MCPASGIApp(manager))],
+        routes=[
+            Route(path, endpoint=_MCPASGIApp(manager)),
+            Route("/cartograph", endpoint=_console, methods=["GET"]),
+            Route("/hooks/reindex", endpoint=_reindex, methods=["POST"]),
+        ],
         middleware=middleware,
         lifespan=lifespan,
     )
@@ -4299,6 +4474,7 @@ def serve_http(
     json_response: bool = False,
     stateless: bool = False,
     session_timeout: float | None = 3600.0,
+    tool_set: str = "both",
 ) -> None:
     """Start the MCP server over Streamable HTTP (MCP spec 2025-03-26).
 
@@ -4331,12 +4507,13 @@ def serve_http(
         json_response=json_response,
         stateless=stateless,
         session_timeout=session_timeout,
+        tool_set=tool_set,
     )
 
     display_host = f"[{host.strip('[]')}]" if ":" in host else host
     auth_note = "api-key required" if api_key else "no auth (set --api-key to require one)"
     print(
-        f"graphify MCP server (streamable-http) on http://{display_host}:{port}{path} - {auth_note}",
+        f"Cartograph MCP server (graphifyy engine, streamable-http) on http://{display_host}:{port}{path} - {auth_note}",
         file=sys.stderr,
     )
     if host in ("0.0.0.0", "::", "") and not api_key:
@@ -4354,7 +4531,7 @@ def _main(argv: list[str] | None = None) -> None:
 
     parser = argparse.ArgumentParser(
         prog="python -m graphify.serve",
-        description="Serve a graphify knowledge graph over MCP (stdio or Streamable HTTP).",
+        description="Serve a Cartograph code graph over MCP (stdio or Streamable HTTP). Engine: graphifyy.",
     )
     parser.add_argument(
         "graph_path",
@@ -4399,20 +4576,41 @@ def _main(argv: list[str] | None = None) -> None:
         default=3600.0,
         help="Reap stateful sessions idle this many seconds (default: 3600; 0 disables)",
     )
+    parser.add_argument(
+        "--tool-set",
+        choices=["hosted", "local", "both"],
+        default="both",
+        help="Which MCP tools to advertise (default: both hosted names and local aliases)",
+    )
+    parser.add_argument(
+        "--repo",
+        action="append",
+        default=None,
+        help="Register an extra repository (repeatable). Its graph is <path>/graphify-out/graph.json.",
+    )
     args = parser.parse_args(argv)
     graph_path = args.graph_flag or args.graph_path or _default_graph_json()
+    if args.repo:
+        from graphify.cartograph import register_repositories
+        register_repositories(args.repo)
 
     if args.transport == "http":
-        serve_http(
-            graph_path,
-            host=args.host,
-            port=args.port,
-            api_key=args.api_key,
-            path=args.path,
-            json_response=args.json_response,
-            stateless=args.stateless,
-            session_timeout=args.session_timeout,
-        )
+        http_kwargs = {
+            "host": args.host,
+            "port": args.port,
+            "api_key": args.api_key,
+            "path": args.path,
+            "json_response": args.json_response,
+            "stateless": args.stateless,
+            "session_timeout": args.session_timeout,
+        }
+        # Only pass tool_set when it differs from the historical default so
+        # callers that wrap serve_http/serve positionally keep working.
+        if args.tool_set != "both":
+            http_kwargs["tool_set"] = args.tool_set
+        serve_http(graph_path, **http_kwargs)
+    elif args.tool_set != "both":
+        serve(graph_path, tool_set=args.tool_set)
     else:
         serve(graph_path)
 
