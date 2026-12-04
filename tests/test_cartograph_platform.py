@@ -332,7 +332,12 @@ def test_console_is_webgl_and_city_has_territories(tmp_path):
     page = console_html()
     assert "webgl2" in page
     assert "minimap" in page
-    assert "code city" in page.lower() or "This is a code city" in page
+    assert "This is a code city" in page
+    assert "Midnight neon" in page
+    assert 'data-theme-pick="blueprint"' in page
+    assert 'data-theme-pick="daylight"' in page
+    assert "bloom" in page
+    assert "function bezier" in page
     graph = tmp_path / "graph.json"
     graph.write_text(json.dumps({
         "directed": True,
