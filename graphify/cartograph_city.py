@@ -183,39 +183,157 @@ def _legend() -> list[dict]:
     ]
 
 
-def _chaikin(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
-    if len(points) < 3:
-        return points
-    out = []
-    for i, (x0, z0) in enumerate(points):
-        x1, z1 = points[(i + 1) % len(points)]
-        out.append((0.75 * x0 + 0.25 * x1, 0.75 * z0 + 0.25 * z1))
-        out.append((0.25 * x0 + 0.75 * x1, 0.25 * z0 + 0.75 * z1))
+# Tower pitch is constant so every district reads as the same city, not a scatter.
+_PITCH = 0.86
+_FILE_GAP = 0.7
+_STREET = 1.9
+
+
+def _worst_ratio(row: list[float], length: float) -> float:
+    if not row or length <= 0:
+        return math.inf
+    total = sum(row)
+    if total <= 0:
+        return math.inf
+    worst = 0.0
+    for size in row:
+        if size <= 0:
+            return math.inf
+        aspect = max((length * length * size) / (total * total), (total * total) / (length * length * size))
+        worst = max(worst, aspect)
+    return worst
+
+
+def _split_row(sizes: list[float], x: float, y: float, w: float, h: float):
+    """Lay sizes along the short side. Returns rects and the leftover rectangle."""
+    covered = sum(sizes)
+    if w >= h:
+        width = covered / h if h else covered
+        rects = []
+        cursor = y
+        for size in sizes:
+            height = size / width if width else 0.0
+            rects.append((x, cursor, width, height))
+            cursor += height
+        return rects, (x + width, y, w - width, h)
+    height = covered / w if w else covered
+    rects = []
+    cursor = x
+    for size in sizes:
+        width = size / height if height else 0.0
+        rects.append((cursor, y, width, height))
+        cursor += width
+    return rects, (x, y + height, w, h - height)
+
+
+def _squarify(sizes: list[float], x: float, y: float, w: float, h: float) -> list[tuple[float, float, float, float]]:
+    """Squarified treemap. `sizes` stays in caller order (largest first)."""
+    total = sum(sizes) or 1.0
+    area = max(w, 1e-6) * max(h, 1e-6)
+    scaled = [size * area / total for size in sizes]
+    out: list[tuple[float, float, float, float]] = []
+
+    def place(rest: list[float], rx: float, ry: float, rw: float, rh: float) -> None:
+        if not rest:
+            return
+        rw = max(rw, 0.0)
+        rh = max(rh, 0.0)
+        if len(rest) == 1 or rw <= 1e-6 or rh <= 1e-6:
+            rects, _leftover = _split_row(rest, rx, ry, max(rw, 1e-6), max(rh, 1e-6))
+            out.extend(rects)
+            return
+        mid = 1
+        short = min(rw, rh)
+        while mid < len(rest) and _worst_ratio(rest[:mid], short) >= _worst_ratio(rest[: mid + 1], short):
+            mid += 1
+        rects, leftover = _split_row(rest[:mid], rx, ry, rw, rh)
+        out.extend(rects)
+        place(rest[mid:], *leftover)
+
+    place(scaled, x, y, w, h)
     return out
 
 
-def _inside(polygon: list[tuple[float, float]], x: float, z: float) -> bool:
-    crossed = False
-    j = len(polygon) - 1
-    for i, (xi, zi) in enumerate(polygon):
-        xj, zj = polygon[j]
-        if ((zi > z) != (zj > z)) and (x < (xj - xi) * (z - zi) / ((zj - zi) or 1e-9) + xi):
-            crossed = not crossed
-        j = i
-    return crossed
+def _rounded_rect(x: float, z: float, w: float, d: float, radius: float, segments: int = 4) -> list[tuple[float, float]]:
+    r = min(max(radius, 0.0), w * 0.5, d * 0.5)
+    if w <= 0 or d <= 0:
+        return [(x, z), (x + 1.0, z), (x, z + 1.0)]
+    if r <= 0.04:
+        return [(x, z), (x + w, z), (x + w, z + d), (x, z + d)]
+    corners = (
+        (x + w - r, z + r, -math.pi / 2, 0.0),
+        (x + w - r, z + d - r, 0.0, math.pi / 2),
+        (x + r, z + d - r, math.pi / 2, math.pi),
+        (x + r, z + r, math.pi, 3 * math.pi / 2),
+    )
+    points: list[tuple[float, float]] = []
+    for cx, cz, start, end in corners:
+        for step in range(segments + 1):
+            angle = start + (end - start) * step / segments
+            points.append((cx + math.cos(angle) * r, cz + math.sin(angle) * r))
+    return points
+
+
+def _pack_blocks(files: list[tuple[str, list[str]]]) -> tuple[float, float, list[dict]]:
+    """Shelf-pack each file as a square grid of towers. Coordinates are local."""
+    specs = []
+    total_cells = 0
+    for filename, nids in files:
+        count = max(1, len(nids))
+        cols = max(1, math.ceil(math.sqrt(count)))
+        rows = max(1, math.ceil(count / cols))
+        specs.append((filename, nids, cols, rows))
+        total_cells += cols * rows
+    target = max(_PITCH, math.sqrt(total_cells or 1) * _PITCH * 1.12)
+    cursor_x = 0.0
+    cursor_z = 0.0
+    row_depth = 0.0
+    placed = []
+    max_x = 0.0
+    for filename, nids, cols, rows in specs:
+        width = cols * _PITCH
+        depth = rows * _PITCH
+        if cursor_x > 0 and cursor_x + width > target + 0.01:
+            cursor_z += row_depth + _FILE_GAP
+            cursor_x = 0.0
+            row_depth = 0.0
+        placed.append({
+            "file": filename,
+            "nids": nids,
+            "x": cursor_x,
+            "z": cursor_z,
+            "w": width,
+            "d": depth,
+            "cols": cols,
+            "rows": rows,
+        })
+        cursor_x += width + _FILE_GAP
+        row_depth = max(row_depth, depth)
+        max_x = max(max_x, cursor_x - _FILE_GAP)
+    return max(max_x, _PITCH), max(cursor_z + row_depth, _PITCH), placed
+
+
+def _community_label(graph, key: str, nids: list[str]) -> str:
+    if key == "other":
+        return "Other communities"
+    for nid in nids[:40]:
+        name = graph.nodes[nid].get("community_name")
+        if name:
+            return str(name)
+    if key in {"None", "none", ""}:
+        return "Unclustered"
+    return f"Community {key}"
 
 
 def build_scene(graph, *, history: dict | None = None, violation_files: set[str] | None = None, max_buildings: int = 28000, territories: int = 36) -> dict:
-    """World layout for the WebGL code city: organic community territories and towers."""
-    import math
-    from collections import defaultdict
-
+    """World layout for the WebGL code city: rounded districts and a tower grid."""
     from graphify.cartograph import _is_file_node, _is_test_node
     from graphify.cartograph_history import file_signal
 
     empty = {
         "regions": [], "districts": [], "buildings": [], "links": {}, "edges": [],
         "legend": _web_legend(), "width": 200, "height": 200, "commits": [], "hidden_symbols": 0,
+        "engine": "webgl", "layout": "grid",
     }
     if graph is None or graph.number_of_nodes() == 0:
         return empty
@@ -226,127 +344,133 @@ def build_scene(graph, *, history: dict | None = None, violation_files: set[str]
         if _is_file_node(graph, nid):
             continue
         by_comm[str(data.get("community"))].append(nid)
-    ranked = sorted(by_comm, key=lambda key: (-len(by_comm[key]), key))
-    major = ranked[:territories]
-    centroids: dict[str, tuple[float, float]] = {}
-    for index, key in enumerate(major):
-        angle = index * 2.399963
-        radius = 6.0 * math.sqrt(index + 0.35)
-        centroids[key] = (math.cos(angle) * radius, math.sin(angle) * radius)
-    if not centroids:
-        centroids["None"] = (0.0, 0.0)
-        major = ["None"]
-    # Grid Voronoi over the major centroids, then an angle-sorted organic outline.
-    xs = [p[0] for p in centroids.values()]
-    zs = [p[1] for p in centroids.values()]
-    span = max(max(xs) - min(xs), max(zs) - min(zs), 1.0)
-    pad = span * 0.28 + 4
-    min_x, max_x = min(xs) - pad, max(xs) + pad
-    min_z, max_z = min(zs) - pad, max(zs) + pad
-    grid = 96
-    owned: dict[str, list[tuple[float, float]]] = {key: [] for key in major}
-    keys = list(centroids)
-    points = list(centroids.values())
-    for gy in range(grid):
-        z = min_z + (max_z - min_z) * gy / (grid - 1)
-        for gx in range(grid):
-            x = min_x + (max_x - min_x) * gx / (grid - 1)
-            best_i = 0
-            best_d = 1e18
-            for i, (cx, cz) in enumerate(points):
-                d = (x - cx) ** 2 + (z - cz) ** 2
-                if d < best_d:
-                    best_d = d
-                    best_i = i
-            owned[keys[best_i]].append((x, z))
+    if not by_comm:
+        return empty
+    ranked = [(int(degrees.get(nid, 0)), nid) for nids in by_comm.values() for nid in nids]
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    hidden = max(0, len(ranked) - max_buildings)
+    present = {nid for _degree, nid in ranked[:max_buildings]}
+    grouped: dict[str, list[str]] = defaultdict(list)
+    for key, nids in by_comm.items():
+        kept = [nid for nid in nids if nid in present]
+        if kept:
+            grouped[key] = kept
+    order = sorted(grouped, key=lambda key: (-len(grouped[key]), key))
+    if len(order) > territories:
+        major = order[: territories - 1]
+        groups = {key: grouped[key] for key in major}
+        groups["other"] = [nid for key in order[territories - 1 :] for nid in grouped[key]]
+        order = major + ["other"]
+    else:
+        groups = {key: grouped[key] for key in order}
+
+    packs = []
+    for key in order:
+        files: dict[str, list[str]] = defaultdict(list)
+        for nid in groups[key]:
+            files[str(graph.nodes[nid].get("source_file") or "unknown")].append(nid)
+        packed_files = []
+        for filename in sorted(files, key=lambda name: (-len(files[name]), name)):
+            nids = sorted(
+                files[filename],
+                key=lambda nid: (-int(degrees.get(nid, 0)), str(graph.nodes[nid].get("label") or ""), nid),
+            )
+            packed_files.append((filename, nids))
+        width, depth, placed = _pack_blocks(packed_files)
+        packs.append((key, width, depth, placed))
+
+    areas = [max(width, _PITCH) * max(depth, _PITCH) for _key, width, depth, _placed in packs]
+    map_w = math.sqrt(sum(areas) * 1.2)
+    map_d = sum(areas) / map_w
+    rects = _squarify(areas, 0.0, 0.0, map_w, map_d)
     regions = []
-    polygons: dict[str, list[tuple[float, float]]] = {}
-    for key in major:
-        cells = owned[key]
-        cx, cz = centroids[key]
-        if len(cells) < 3:
-            ring = [(cx + math.cos(a) * 3, cz + math.sin(a) * 3) for a in (i * math.tau / 8 for i in range(8))]
-        else:
-            ring = sorted(cells, key=lambda p: math.atan2(p[1] - cz, p[0] - cx))
-            # Keep a few dozen outline samples so the mesh stays light.
-            step = max(1, len(ring) // 28)
-            ring = ring[::step]
-            ring = _chaikin(_chaikin(ring))
-        polygons[key] = ring
-        hue = (hash(key) % 360) / 360
+    districts = []
+    buildings = []
+    for index, ((key, pack_w, pack_d, placed), rect) in enumerate(zip(packs, rects)):
+        rx, rz, rw, rd = rect
+        gap = min(_STREET, rw * 0.28, rd * 0.28)
+        inner_x = rx + gap / 2
+        inner_z = rz + gap / 2
+        inner_w = max(0.4, rw - gap)
+        inner_d = max(0.4, rd - gap)
+        # Prefer a constant tower size. Scale down only when the cell is tighter than the pack.
+        scale = min(1.0, inner_w / pack_w if pack_w else 1.0, inner_d / pack_d if pack_d else 1.0)
+        scale = max(scale, 0.45)
+        used_w = pack_w * scale
+        used_d = pack_d * scale
+        origin_x = inner_x + max(0.0, (inner_w - used_w) / 2)
+        origin_z = inner_z + max(0.0, (inner_d - used_d) / 2)
+        radius = min(1.05, inner_w * 0.18, inner_d * 0.18)
+        polygon = _rounded_rect(inner_x, inner_z, inner_w, inner_d, radius)
+        sample = groups[key]
         regions.append({
             "id": key,
-            "label": f"community {key}",
-            "x": cx, "z": cz, "w": 1, "h": 1,
-            "polygon": [[round(x, 2), round(z, 2)] for x, z in ring],
-            "hue": round(hue, 4),
-            "symbols": len(by_comm[key]),
-            "files": len({str(graph.nodes[n].get("source_file") or "") for n in by_comm[key]}),
+            "label": _community_label(graph, key, sample),
+            "x": round(inner_x + inner_w / 2, 3),
+            "z": round(inner_z + inner_d / 2, 3),
+            "w": round(inner_w, 3),
+            "h": round(inner_d, 3),
+            "polygon": [[round(px, 2), round(pz, 2)] for px, pz in polygon],
+            "shade": round(0.94 + (index % 5) * 0.03, 3),
+            "symbols": len(sample),
+            "files": len(placed),
         })
-    # Nearest major community for nodes that live in a small cluster.
-    def _home(key: str) -> str:
-        if key in polygons:
-            return key
-        return min(major, key=lambda item: (centroids[item][0]) ** 2 + (centroids[item][1]) ** 2)
-
-    shown: list[tuple[int, str]] = []
-    for key, nids in by_comm.items():
-        for nid in nids:
-            shown.append((int(degrees.get(nid, 0)), nid))
-    shown.sort(key=lambda item: (-item[0], item[1]))
-    hidden = max(0, len(shown) - max_buildings)
-    shown_ids = [nid for _deg, nid in shown[:max_buildings]]
-    present = set(shown_ids)
-    buildings = []
-    file_counts: dict[str, int] = defaultdict(int)
-    for nid in shown_ids:
-        data = graph.nodes[nid]
-        source = str(data.get("source_file") or "unknown")
-        key = _home(str(data.get("community")))
-        polygon = polygons.get(key) or [(0, 0), (1, 0), (0, 1)]
-        cx, cz = centroids.get(key, (0.0, 0.0))
-        slot = file_counts[source]
-        file_counts[source] += 1
-        seed = abs(hash(nid)) % 10000
-        placed = None
-        for attempt in range(10):
-            ang = (seed + attempt * 47) / 10000 * math.tau
-            rad = 0.4 + ((seed // 7 + attempt) % 100) / 100 * 3.2
-            x = cx + math.cos(ang) * rad
-            z = cz + math.sin(ang) * rad + (slot % 5) * 0.15
-            if _inside(polygon, x, z) or attempt == 9:
-                placed = (x, z)
-                break
-        x, z = placed or (cx, cz)
-        degree = int(degrees.get(nid, 0))
-        signal = file_signal(history, source)
-        tested = _is_test_node(graph, nid) or "/tests/" in source.replace("\\", "/") or source.split("/")[-1].startswith("test_")
-        violated = source in violation_files
-        heat = 0.12 + (0.0 if tested else 0.48) + min(0.4, signal["churn"] / 120.0) + (0.25 if violated else 0)
-        heat = max(0.0, min(1.0, heat))
-        label = str(data.get("label") or nid)
-        buildings.append({
-            "id": nid,
-            "label": label,
-            "file": source,
-            "x": round(x, 3),
-            "z": round(z, 3),
-            "h": round(0.35 + math.log1p(degree) * 0.85, 3),
-            "heat": round(heat, 3),
-            "degree": degree,
-            "tested": tested,
-            "churn": signal["churn"],
-            "owner": signal["owner"],
-            "violation": violated,
-            "community": key,
-            "why": (
-                f"{label} in {source}. {degree} connections. "
-                + ("A test covers this area. " if tested else "No linked test. ")
-                + (f"Churn {signal['churn']}. " if signal["churn"] else "")
-                + ("An architecture rule flags this file." if violated else "Taller towers are used by more of the system.")
-            ),
-        })
-    links = {}
+        for block in placed:
+            count = len(block["nids"])
+            cols = block["cols"]
+            rows = block["rows"]
+            districts.append({
+                "id": f"{key}:{block['file']}",
+                "file": block["file"],
+                "region": key,
+                "x": round(origin_x + block["x"] * scale, 3),
+                "z": round(origin_z + block["z"] * scale, 3),
+                "w": round(block["w"] * scale, 3),
+                "d": round(block["d"] * scale, 3),
+                "symbols": count,
+            })
+            for slot, nid in enumerate(block["nids"]):
+                col = slot % cols
+                row = slot // cols
+                local_x = (col + 0.5) * _PITCH
+                local_z = (row + 0.5) * _PITCH
+                if row == rows - 1:
+                    short = count - (rows - 1) * cols
+                    local_x += (cols - short) * _PITCH * 0.5
+                data = graph.nodes[nid]
+                source = str(data.get("source_file") or "unknown")
+                degree = int(degrees.get(nid, 0))
+                signal = file_signal(history, source)
+                tested = _is_test_node(graph, nid) or "/tests/" in source.replace("\\", "/") or source.split("/")[-1].startswith("test_")
+                violated = source in violation_files or any(
+                    bool(item) and (source.endswith(item) or item.endswith(source))
+                    for item in violation_files
+                )
+                heat = 0.12 + (0.0 if tested else 0.48) + min(0.4, signal["churn"] / 120.0) + (0.25 if violated else 0)
+                heat = max(0.0, min(1.0, heat))
+                label = str(data.get("label") or nid)
+                buildings.append({
+                    "id": nid,
+                    "label": label,
+                    "file": source,
+                    "x": round(origin_x + (block["x"] + local_x) * scale, 3),
+                    "z": round(origin_z + (block["z"] + local_z) * scale, 3),
+                    "h": round(0.42 + math.log1p(degree) * 1.15, 3),
+                    "heat": round(heat, 3),
+                    "degree": degree,
+                    "tested": tested,
+                    "churn": signal["churn"],
+                    "owner": signal["owner"],
+                    "violation": violated,
+                    "community": key,
+                    "why": (
+                        f"{label} in {source}. {degree} connections. "
+                        + ("A test covers this area. " if tested else "No linked test. ")
+                        + (f"Churn {signal['churn']}. " if signal["churn"] else "")
+                        + ("An architecture rule flags this file." if violated else "Taller towers are used by more of the system.")
+                    ),
+                })
+    links: dict[str, dict[str, list[str]]] = {}
     edges = []
     callers: dict[str, list[str]] = defaultdict(list)
     callees: dict[str, list[str]] = defaultdict(list)
@@ -366,12 +490,16 @@ def build_scene(graph, *, history: dict | None = None, violation_files: set[str]
     commits = []
     if history:
         for commit in (history.get("commits") or [])[:30]:
-            commits.append({"sha": str(commit.get("sha") or "")[:7], "summary": commit.get("summary") or "", "files": commit.get("files") or []})
+            commits.append({
+                "sha": str(commit.get("sha") or "")[:7],
+                "summary": commit.get("summary") or "",
+                "files": commit.get("files") or [],
+            })
     return {
-        "width": round(max_x - min_x, 2),
-        "height": round(max_z - min_z, 2),
+        "width": round(map_w, 2),
+        "height": round(map_d, 2),
         "regions": regions,
-        "districts": [{"id": key, "file": key, "region": key} for key in major],
+        "districts": districts,
         "buildings": buildings,
         "links": links,
         "edges": edges,
@@ -379,15 +507,16 @@ def build_scene(graph, *, history: dict | None = None, violation_files: set[str]
         "commits": commits,
         "legend": _web_legend(),
         "engine": "webgl",
+        "layout": "grid",
     }
 
 
 def _web_legend() -> list[dict]:
     return [
-        {"swatch": "#1ee0a0", "label": "Cool towers have tests and little churn"},
-        {"swatch": "#ff4d6d", "label": "Hot towers are untested or recently churned"},
-        {"swatch": "#ffc14d", "label": "Amber pulse: high git churn"},
-        {"swatch": "#3ee0ff", "label": "Cyan pulse: the agent read or wrote memory"},
-        {"swatch": "#8b7cff", "label": "Violet flows: call edges from the selected tower"},
+        {"swatch": "#38E8FF", "label": "Cool towers are tested and quiet"},
+        {"swatch": "#3F92FF", "label": "Electric blue is healthy code"},
+        {"swatch": "#FFB020", "label": "Amber towers are untested or recently churned"},
+        {"swatch": "#E8362B", "label": "Red towers are high churn or break a rule"},
+        {"swatch": "#FF2BD6", "label": "Magenta flows are calls from the selected tower"},
     ]
 
