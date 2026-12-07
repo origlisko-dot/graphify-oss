@@ -482,38 +482,14 @@ void main() {
   col = mix(col, uFog, smoothstep(uFog0, uFog1, vz));
   o = vec4(col, 1.0);
 }`;
-const flowVS = `#version 300 es
-layout(location=0) in vec3 p;
-layout(location=1) in vec2 flow;
-uniform mat4 uMvp;
-out vec2 vF;
-void main() { vF = flow; gl_Position = uMvp * vec4(p, 1.0); }`;
-const flowFS = `#version 300 es
-precision highp float;
-in vec2 vF;
-uniform vec3 uAccent; uniform float uTime;
-out vec4 o;
-void main() {
-  float head = fract(uTime * 0.42);
-  float d = abs(vF.x - head); d = min(d, 1.0 - d);
-  float pulse = smoothstep(0.14, 0.0, d);
-  float band = 1.0 - abs(vF.y);
-  float alpha = band * band * (0.22 + 0.78 * pulse);
-  o = vec4(uAccent * (0.65 + pulse), alpha);
-}`;
 const pointVS = `#version 300 es
 layout(location=0) in vec4 spark;
-uniform mat4 uMvp; uniform float uTime; uniform float uScale;
+uniform mat4 uMvp; uniform float uScale;
 out float vA;
-float circ(float d) { d = abs(d); return min(d, 1.0 - d); }
 void main() {
-  float phase = fract(uTime * 0.42);
-  float a = smoothstep(0.055, 0.0, circ(spark.w - phase));
-  float b = smoothstep(0.04, 0.0, circ(spark.w - fract(phase + 0.33)));
-  float c = smoothstep(0.035, 0.0, circ(spark.w - fract(phase + 0.66)));
-  vA = max(a, max(b * 0.8, c * 0.65));
+  vA = spark.w;
   gl_Position = uMvp * vec4(spark.xyz, 1.0);
-  gl_PointSize = vA > 0.01 ? (10.0 + 22.0 * vA) * (uScale / max(gl_Position.w, 0.25)) : 0.0;
+  gl_PointSize = (8.0 + 18.0 * vA) * (uScale / max(gl_Position.w, 0.25));
 }`;
 const pointFS = `#version 300 es
 precision highp float;
@@ -656,9 +632,12 @@ function bezier(a, b, t) {
   ];
 }
 
-let towerProg, shadowProg, solidProg, groundProg, flowProg, pointProg, ringProg, brightProg, blurProg, compositeProg;
+let towerProg, shadowProg, solidProg, groundProg, pointProg, ringProg, brightProg, blurProg, compositeProg;
 let towerBuf, towerVerts, shadowBuf, instBuf, fxBuf, groundBuf, districtBuf, districtCount;
-let flowBuf, flowCount = 0, pointBuf, pointCount = 0, ringBuf, ringVerts, triBuf;
+let pointBuf, pointCount = 0, ringBuf, ringVerts, triBuf;
+const FLOW_PARTICLES = 6;
+const FLOW_SPEED = 0.42;
+let flowPaths = [];
 let sceneFbo, sceneTex, sceneDepth, bloomFbo, bloomA, bloomB, bloomW = 2, bloomH = 2, bloomOk = false, targetW = 0, targetH = 0;
 const uni = {};
 
@@ -705,7 +684,6 @@ function initGl() {
   shadowProg = program(shadowVS, shadowFS, "shadow");
   solidProg = program(solidVS, solidFS, "solid");
   groundProg = program(groundVS, groundFS, "ground");
-  flowProg = program(flowVS, flowFS, "flow");
   pointProg = program(pointVS, pointFS, "point");
   ringProg = program(ringVS, ringFS, "ring");
   brightProg = program(quadVS, brightFS, "bloom");
@@ -715,8 +693,7 @@ function initGl() {
   uni.shadow = grab(shadowProg, ["uMvp", "uAlpha"]);
   uni.solid = grab(solidProg, ["uMvp"]);
   uni.ground = grab(groundProg, ["uMvp", "uView", "uGround", "uStreet", "uFog", "uGrid", "uFog0", "uFog1"]);
-  uni.flow = grab(flowProg, ["uMvp", "uAccent", "uTime"]);
-  uni.point = grab(pointProg, ["uMvp", "uTime", "uScale", "uAccent"]);
+  uni.point = grab(pointProg, ["uMvp", "uScale", "uAccent"]);
   uni.ring = grab(ringProg, ["uMvp", "uCenter", "uRadius", "uAccent", "uTime"]);
   uni.bright = grab(brightProg, ["uTex", "uThreshold"]);
   uni.blur = grab(blurProg, ["uTex", "uDir"]);
@@ -727,7 +704,6 @@ function initGl() {
   ringBuf = buf(discMesh(48));
   ringVerts = discMesh(48).length / 2;
   triBuf = buf(new Float32Array([-1, -1, 3, -1, -1, 3]));
-  flowBuf = gl.createBuffer();
   pointBuf = gl.createBuffer();
   districtBuf = gl.createBuffer();
   groundBuf = gl.createBuffer();
@@ -869,41 +845,48 @@ function splitFlows(b) {
   return {near, far};
 }
 function rebuildFlows() {
-  const ribbon = [], points = [];
-  flowCount = 0; pointCount = 0;
+  flowPaths = [];
   if (selected) {
     const flows = splitFlows(selected);
     const hops = [
       ...flows.near.callees.map(other => [selected, other]),
       ...flows.near.callers.map(other => [other, selected]),
     ];
+    const reach = flowReach(selected);
     hops.forEach(([from, to]) => {
       const dist = Math.hypot(to.x - from.x, to.z - from.z);
-      const reach = flowReach(selected);
       if (dist > reach) return;
-      const steps = 24;
-      let prev = null;
-      for (let i = 0; i <= steps; i++) {
-        const t = i / steps;
-        const p = bezier(from, to, t);
-        points.push(p[0], p[1], p[2], t);
-        if (prev) {
-          const dx = p[0] - prev[0], dz = p[2] - prev[2];
-          const len = Math.hypot(dx, dz) || 1;
-          const sx = -dz / len * 0.075, sz = dx / len * 0.075;
-          const t0 = (i - 1) / steps;
-          const pair = (pt, along, side) => ribbon.push(pt[0] + sx * side, pt[1], pt[2] + sz * side, along, side);
-          pair(prev, t0, -1); pair(prev, t0, 1); pair(p, t, -1);
-          pair(prev, t0, 1); pair(p, t, 1); pair(p, t, -1);
-        }
-        prev = p;
-      }
+      const samples = [];
+      for (let i = 0; i <= 24; i++) samples.push(bezier(from, to, i / 24));
+      flowPaths.push(samples);
     });
   }
-  flowCount = ribbon.length / 5;
+  advanceParticles(0);
+}
+function pointOn(samples, t) {
+  const n = samples.length - 1;
+  const f = Math.min(0.9999, Math.max(0, t)) * n;
+  const i0 = Math.floor(f);
+  const u = f - i0;
+  const a = samples[i0];
+  const b = samples[i0 + 1];
+  return [
+    a[0] + (b[0] - a[0]) * u,
+    a[1] + (b[1] - a[1]) * u,
+    a[2] + (b[2] - a[2]) * u,
+  ];
+}
+function advanceParticles(time) {
+  const points = [];
+  for (const samples of flowPaths) {
+    for (let i = 0; i < FLOW_PARTICLES; i++) {
+      const t = (time * FLOW_SPEED + i / FLOW_PARTICLES) % 1;
+      const p = pointOn(samples, t);
+      const life = Math.sin(Math.PI * t);
+      points.push(p[0], p[1], p[2], 0.2 + 0.8 * life);
+    }
+  }
   pointCount = points.length / 4;
-  gl.bindBuffer(gl.ARRAY_BUFFER, flowBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ribbon), gl.DYNAMIC_DRAW);
   gl.bindBuffer(gl.ARRAY_BUFFER, pointBuf);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(points), gl.DYNAMIC_DRAW);
 }
@@ -1019,21 +1002,9 @@ function drawScene(view, mvp, time, e) {
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
   gl.depthMask(false);
-  if (flowCount) {
-    gl.useProgram(flowProg);
-    gl.uniformMatrix4fv(uni.flow.uMvp, false, mvp);
-    gl.uniform3fv(uni.flow.uAccent, hexToRgb(theme.accent));
-    gl.uniform1f(uni.flow.uTime, time);
-    gl.bindBuffer(gl.ARRAY_BUFFER, flowBuf);
-    attribs(0b11);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
-    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12);
-    gl.drawArrays(gl.TRIANGLES, 0, flowCount);
-  }
   if (pointCount) {
     gl.useProgram(pointProg);
     gl.uniformMatrix4fv(uni.point.uMvp, false, mvp);
-    gl.uniform1f(uni.point.uTime, time);
     gl.uniform1f(uni.point.uScale, canvas.height / 700);
     gl.uniform3fv(uni.point.uAccent, hexToRgb(theme.accent));
     gl.bindBuffer(gl.ARRAY_BUFFER, pointBuf);
@@ -1059,6 +1030,7 @@ function drawScene(view, mvp, time, e) {
 function drawOnce(now) {
   if (!gl || !built) return;
   const time = STILL || BENCH ? (BENCH ? now / 1000 : TIME0) : now / 1000;
+  advanceParticles(time);
   paintFx();
   const pack = mvpNow();
   const fog = hexToRgb(theme.fog);
