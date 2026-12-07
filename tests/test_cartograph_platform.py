@@ -414,7 +414,11 @@ def test_console_is_webgl_and_city_has_territories(tmp_path):
     assert "quad(v, bottom[i], top[i], top[j], bottom[j], 0)" in page
     assert "corner.x * s" in page
     assert "bezier(from, to, t)" in page
-    assert "[id, selected.id]" in page
+    assert "[other, selected]" in page
+    assert "function flowReach" in page
+    assert "dist > reach" in page
+    assert "Farther calls, not drawn across the city" in page
+    assert "fract(phase + 0.66)" in page
     graph = tmp_path / "graph.json"
     graph.write_text(json.dumps({
         "directed": True,

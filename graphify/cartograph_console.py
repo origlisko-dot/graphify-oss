@@ -509,8 +509,9 @@ float circ(float d) { d = abs(d); return min(d, 1.0 - d); }
 void main() {
   float phase = fract(uTime * 0.42);
   float a = smoothstep(0.055, 0.0, circ(spark.w - phase));
-  float b = smoothstep(0.04, 0.0, circ(spark.w - fract(phase + 0.46)));
-  vA = max(a, b * 0.75);
+  float b = smoothstep(0.04, 0.0, circ(spark.w - fract(phase + 0.33)));
+  float c = smoothstep(0.035, 0.0, circ(spark.w - fract(phase + 0.66)));
+  vA = max(a, max(b * 0.8, c * 0.65));
   gl_Position = uMvp * vec4(spark.xyz, 1.0);
   gl_PointSize = vA > 0.01 ? (10.0 + 22.0 * vA) * (uScale / max(gl_Position.w, 0.25)) : 0.0;
 }`;
@@ -847,19 +848,39 @@ function applyShot(span) {
 function snap() {
   cam.yaw = cam.fyaw; cam.pitch = cam.fpitch; cam.dist = cam.fdist; cam.tx = cam.ftx; cam.tz = cam.ftz;
 }
+function flowReach(b) {
+  const region = (city.regions || []).find(item => item.id === b.community);
+  const span = region ? Math.max(region.w || 0, region.h || 0) : 0;
+  return Math.max(span * 1.35, (city.street || 2) * 6, 12);
+}
+function splitFlows(b) {
+  const link = (city.links || {})[b.id] || {};
+  const reach = flowReach(b);
+  const near = {callers: [], callees: []};
+  const far = {callers: [], callees: []};
+  for (const kind of ["callers", "callees"]) {
+    for (const id of link[kind] || []) {
+      const other = (city.buildings || [])[byId.get(id)];
+      if (!other) continue;
+      const dist = Math.hypot(other.x - b.x, other.z - b.z);
+      (dist > reach ? far : near)[kind].push(other);
+    }
+  }
+  return {near, far};
+}
 function rebuildFlows() {
   const ribbon = [], points = [];
   flowCount = 0; pointCount = 0;
   if (selected) {
-    const link = (city.links || {})[selected.id] || {};
+    const flows = splitFlows(selected);
     const hops = [
-      ...(link.callees || []).map(id => [selected.id, id]),
-      ...(link.callers || []).map(id => [id, selected.id]),
+      ...flows.near.callees.map(other => [selected, other]),
+      ...flows.near.callers.map(other => [other, selected]),
     ];
-    hops.forEach(([fromId, toId]) => {
-      const from = fromId === selected.id ? selected : (city.buildings || [])[byId.get(fromId)];
-      const to = toId === selected.id ? selected : (city.buildings || [])[byId.get(toId)];
-      if (!from || !to) return;
+    hops.forEach(([from, to]) => {
+      const dist = Math.hypot(to.x - from.x, to.z - from.z);
+      const reach = flowReach(selected);
+      if (dist > reach) return;
       const steps = 24;
       let prev = null;
       for (let i = 0; i <= steps; i++) {
@@ -1173,17 +1194,24 @@ function loop(now) {
 function riskWord(heat) { return heat < 0.28 ? "Quiet" : heat < 0.62 ? "Watch" : "At risk"; }
 function select(b, panel) {
   selected = b;
-  const link = (city.links || {})[b.id] || {};
-  focus = new Set([b.id, ...(link.callers || []), ...(link.callees || [])]);
+  const flows = splitFlows(b);
+  focus = new Set([b.id, ...flows.near.callers.map(item => item.id), ...flows.near.callees.map(item => item.id)]);
   rebuildFlows();
   cam.ftx = b.x; cam.ftz = b.z;
   cam.fdist = Math.max(7, Math.min(cam.fdist, 16));
   cam.fpitch = 0.94;
   document.getElementById("node-body").textContent = b.why || b.label;
-  const name = id => ((city.buildings || [])[byId.get(id)] || {}).label;
-  const callers = (link.callers || []).map(name).filter(Boolean);
-  const callees = (link.callees || []).map(name).filter(Boolean);
-  document.getElementById("impact-body").textContent = "Callers: " + (callers.join(", ") || "none indexed") + "\nCallees: " + (callees.join(", ") || "none indexed") + "\n" + (b.why || "");
+  const labels = list => list.map(item => item.label).filter(Boolean);
+  const callers = labels(flows.near.callers);
+  const callees = labels(flows.near.callees);
+  const farther = labels([...flows.far.callers, ...flows.far.callees]);
+  const lines = [
+    "Callers: " + (callers.join(", ") || "none in this neighborhood"),
+    "Callees: " + (callees.join(", ") || "none in this neighborhood"),
+  ];
+  if (farther.length) lines.push("Farther calls, not drawn across the city: " + farther.join(", "));
+  lines.push(b.why || "");
+  document.getElementById("impact-body").textContent = lines.join("\n");
   if (panel) showPanel("node");
 }
 function rayPick(ev) {
