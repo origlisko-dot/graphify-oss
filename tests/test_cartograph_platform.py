@@ -13,7 +13,7 @@ import pytest
 from graphify.cartograph import dispatch
 from graphify.cartograph_activity import record_tool_call, redact, session_report
 from graphify.cartograph_ci import impact_markdown
-from graphify.cartograph_city import build_city
+from graphify.cartograph_city import THEMES, build_city, build_scene, theme_risk_distance
 from graphify.cartograph_history import collect_history, write_history
 from graphify.cartograph_hooks import changed_files_from_push, sign_github, verify_github, verify_gitlab
 from graphify.cartograph_install import install_clients
@@ -267,6 +267,51 @@ def test_city_map_has_regions_districts_and_a_reason():
     assert city["legend"]
 
 
+def test_scene_lays_towers_on_a_rounded_grid():
+    graph = nx.DiGraph()
+    for index in range(6):
+        graph.add_node(f"a{index}", label=f"alpha{index}()", source_file="app.py", community=0)
+    for index in range(3):
+        graph.add_node(f"b{index}", label=f"beta{index}()", source_file="lib.py", community=1)
+    graph.add_node("t", label="test_alpha()", source_file="tests/test_app.py", community=0)
+    graph.add_edge("a0", "a1", relation="calls", confidence="EXTRACTED")
+    scene = build_scene(graph, territories=8)
+    assert scene["layout"] == "grid"
+    assert scene["engine"] == "webgl"
+    assert scene["pitch"] > 0
+    assert scene["street"] > 0
+    assert len(scene["regions"]) == 2
+    assert len(scene["regions"][0]["polygon"]) >= 16
+    app = [item for item in scene["buildings"] if item["file"] == "app.py"]
+    xs = sorted({round(item["x"], 3) for item in app})
+    gaps = [round(xs[i + 1] - xs[i], 3) for i in range(len(xs) - 1)]
+    assert len(xs) >= 2
+    assert max(gaps) - min(gaps) < 0.05
+    boxes = []
+    for region in scene["regions"]:
+        px = [point[0] for point in region["polygon"]]
+        pz = [point[1] for point in region["polygon"]]
+        boxes.append((min(px), min(pz), max(px), max(pz)))
+    first, second = boxes
+    separated = (
+        first[2] <= second[0] + 0.05
+        or second[2] <= first[0] + 0.05
+        or first[3] <= second[1] + 0.05
+        or second[3] <= first[1] + 0.05
+    )
+    assert separated
+    tested = next(item for item in scene["buildings"] if item["file"].startswith("tests/"))
+    untested = next(item for item in scene["buildings"] if item["file"] == "app.py")
+    assert tested["heat"] < untested["heat"]
+    assert scene["links"]["a0"]["callees"] == ["a1"]
+
+
+def test_theme_risk_colors_stay_distinct_for_every_kind_of_color_vision():
+    assert set(THEMES) == {"midnight", "blueprint", "daylight"}
+    for theme_id in THEMES:
+        assert theme_risk_distance(theme_id) >= 0.15, theme_id
+
+
 def test_hnsw_recall_matches_brute_force():
     import numpy as np
     from graphify.cartograph_ann import NumpyHNSW
@@ -306,7 +351,14 @@ def test_console_is_webgl_and_city_has_territories(tmp_path):
     page = console_html()
     assert "webgl2" in page
     assert "minimap" in page
-    assert "code city" in page.lower() or "This is a code city" in page
+    assert "This is a code city" in page
+    assert "Midnight neon" in page
+    assert 'data-theme-pick="blueprint"' in page
+    assert 'data-theme-pick="daylight"' in page
+    assert "bloom" in page
+    assert "function bezier" in page
+    assert "in vec4 spark" in page
+    assert "in vec4 sample" not in page
     graph = tmp_path / "graph.json"
     graph.write_text(json.dumps({
         "directed": True,
