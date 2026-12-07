@@ -304,6 +304,58 @@ def test_scene_lays_towers_on_a_rounded_grid():
     untested = next(item for item in scene["buildings"] if item["file"] == "app.py")
     assert tested["heat"] < untested["heat"]
     assert scene["links"]["a0"]["callees"] == ["a1"]
+    assert app[0]["scale"] > 0
+
+
+def _inside(polygon, x, z):
+    crossed = False
+    j = len(polygon) - 1
+    for i, (xi, zi) in enumerate(polygon):
+        xj, zj = polygon[j]
+        if ((zi > z) != (zj > z)) and (x < (xj - xi) * (z - zi) / ((zj - zi) or 1e-9) + xi):
+            crossed = not crossed
+        j = i
+    return crossed
+
+
+def test_tight_districts_keep_scaled_towers_inside():
+    graph = nx.DiGraph()
+    for count, community, filename in ((100, 0, "big.py"), (10, 1, "mid.py"), (1, 2, "tiny.py")):
+        for index in range(count):
+            graph.add_node(f"{community}-{index}", label=f"n{index}()", source_file=filename, community=community)
+    scene = build_scene(graph, territories=8)
+    regions = {region["id"]: region for region in scene["regions"]}
+    assert len(regions) == 3
+    for building in scene["buildings"]:
+        region = regions[building["community"]]
+        assert _inside(region["polygon"], building["x"], building["z"])
+        px = [point[0] for point in region["polygon"]]
+        pz = [point[1] for point in region["polygon"]]
+        assert min(px) - 0.05 <= building["x"] <= max(px) + 0.05
+        assert min(pz) - 0.05 <= building["z"] <= max(pz) + 0.05
+        assert 0 < building["scale"] <= 1
+    big = [item for item in scene["buildings"] if item["file"] == "big.py"]
+    same_row = [item for item in big if item["z"] == big[0]["z"]]
+    xs = sorted(item["x"] for item in same_row)
+    gaps = [xs[i + 1] - xs[i] for i in range(len(xs) - 1)]
+    assert gaps
+    assert max(abs(gap - scene["pitch"] * big[0]["scale"]) for gap in gaps) < 0.02
+
+
+def test_violation_flag_does_not_follow_a_filename_suffix():
+    graph = nx.DiGraph()
+    graph.add_node("api", label="handler()", source_file="api.py", community=0)
+    graph.add_node("test", label="check()", source_file="test_api.py", community=0)
+    graph.add_node("legacy", label="old()", source_file="legacy.py", community=1)
+    graph.add_node("mine", label="mine()", source_file="old_api.py", community=1)
+    scene = build_scene(graph, violation_files={"test_api.py", "old_api.py"})
+    by_file = {item["file"]: item for item in scene["buildings"]}
+    assert by_file["test_api.py"]["violation"] is True
+    assert by_file["old_api.py"]["violation"] is True
+    assert by_file["api.py"]["violation"] is False
+    assert by_file["legacy.py"]["violation"] is False
+    assert by_file["api.py"]["heat"] == pytest.approx(0.60)
+    assert by_file["old_api.py"]["heat"] == pytest.approx(0.85)
 
 
 def test_theme_risk_colors_stay_distinct_for_every_kind_of_color_vision():
@@ -359,6 +411,10 @@ def test_console_is_webgl_and_city_has_territories(tmp_path):
     assert "function bezier" in page
     assert "in vec4 spark" in page
     assert "in vec4 sample" not in page
+    assert "quad(v, bottom[i], top[i], top[j], bottom[j], 0)" in page
+    assert "corner.x * s" in page
+    assert "bezier(from, to, t)" in page
+    assert "[id, selected.id]" in page
     graph = tmp_path / "graph.json"
     graph.write_text(json.dumps({
         "directed": True,

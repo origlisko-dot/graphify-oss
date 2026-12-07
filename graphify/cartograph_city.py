@@ -567,11 +567,11 @@ def build_scene(graph, *, history: dict | None = None, violation_files: set[str]
         gap = min(_STREET, rw * 0.28, rd * 0.28)
         inner_x = rx + gap / 2
         inner_z = rz + gap / 2
-        inner_w = max(0.4, rw - gap)
-        inner_d = max(0.4, rd - gap)
-        # Prefer a constant tower size. Scale down only when the cell is tighter than the pack.
+        inner_w = max(1e-3, rw - gap)
+        inner_d = max(1e-3, rd - gap)
+        # Shrink the whole lot, towers included, so a narrow cell stays inside its streets.
         scale = min(1.0, inner_w / pack_w if pack_w else 1.0, inner_d / pack_d if pack_d else 1.0)
-        scale = max(scale, 0.45)
+        scale = max(scale, 1e-3)
         used_w = pack_w * scale
         used_d = pack_d * scale
         origin_x = inner_x + max(0.0, (inner_w - used_w) / 2)
@@ -618,10 +618,7 @@ def build_scene(graph, *, history: dict | None = None, violation_files: set[str]
                 degree = int(degrees.get(nid, 0))
                 signal = file_signal(history, source)
                 tested = _is_test_node(graph, nid) or "/tests/" in source.replace("\\", "/") or source.split("/")[-1].startswith("test_")
-                violated = source in violation_files or any(
-                    bool(item) and (source.endswith(item) or item.endswith(source))
-                    for item in violation_files
-                )
+                violated = source in violation_files
                 heat = 0.12 + (0.0 if tested else 0.48) + min(0.4, signal["churn"] / 120.0) + (0.25 if violated else 0)
                 heat = max(0.0, min(1.0, heat))
                 label = str(data.get("label") or nid)
@@ -634,6 +631,7 @@ def build_scene(graph, *, history: dict | None = None, violation_files: set[str]
                     "h": round(0.42 + math.log1p(degree) * 1.15, 3),
                     "heat": round(heat, 3),
                     "degree": degree,
+                    "scale": round(scale, 4),
                     "tested": tested,
                     "churn": signal["churn"],
                     "owner": signal["owner"],

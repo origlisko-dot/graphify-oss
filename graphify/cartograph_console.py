@@ -376,6 +376,7 @@ layout(location=1) in vec3 normal;
 layout(location=2) in float kind;
 layout(location=3) in vec4 inst;
 layout(location=4) in vec4 fx;
+layout(location=5) in float span;
 uniform mat4 uMvp;
 uniform mat4 uView;
 uniform float uTime;
@@ -387,14 +388,15 @@ vec3 ramp(float t) {
 }
 void main() {
   float h = max(inst.z, 0.35);
-  vec3 p = vec3(corner.x, corner.y * h + 0.06, corner.z);
+  float s = max(span, 0.001);
+  vec3 p = vec3(corner.x * s, corner.y * h + 0.06, corner.z * s);
   p.x += inst.x; p.z += inst.y;
   vec3 albedo = ramp(clamp(inst.w, 0.0, 1.0));
   albedo = mix(albedo, uAccent, fx.w * 0.55);
   albedo += uAccent * fx.y * 0.45;
   albedo += uMemory * fx.z * 0.7;
   vAlbedo = albedo;
-  vN = normalize(vec3(normal.x, normal.y / h, normal.z));
+  vN = normalize(vec3(normal.x / s, normal.y / h, normal.z / s));
   vWorld = p; vKind = kind; vLit = fx.x; vLocalY = corner.y;
   vec4 view = uView * vec4(p, 1.0);
   vViewZ = -view.z;
@@ -427,12 +429,14 @@ const shadowVS = `#version 300 es
 layout(location=0) in vec3 corner;
 layout(location=3) in vec4 inst;
 layout(location=4) in vec4 fx;
+layout(location=5) in float span;
 uniform mat4 uMvp;
 out vec2 vLocal; out float vLit;
 void main() {
+  float s = max(span, 0.001);
   vLocal = corner.xz;
   vLit = fx.x;
-  vec3 p = vec3(inst.x + corner.x * 0.62, 0.055, inst.y + corner.z * 0.62);
+  vec3 p = vec3(inst.x + corner.x * 0.62 * s, 0.055, inst.y + corner.z * 0.62 * s);
   gl_Position = uMvp * vec4(p, 1.0);
 }`;
 const shadowFS = `#version 300 es
@@ -620,14 +624,14 @@ function towerMesh() {
   const top = [[-T, 1, -T], [T, 1, -T], [T, 1, T], [-T, 1, T]];
   for (let i = 0; i < 4; i++) {
     const j = (i + 1) % 4;
-    quad(v, bottom[i], bottom[j], top[j], top[i], 0);
+    quad(v, bottom[i], top[i], top[j], bottom[j], 0);
   }
   quad(v, top[0], top[3], top[2], top[1], 0);
   const cb = [[-C, y0, -C], [C, y0, -C], [C, y0, C], [-C, y0, C]];
   const ct = [[-C, y1, -C], [C, y1, -C], [C, y1, C], [-C, y1, C]];
   for (let i = 0; i < 4; i++) {
     const j = (i + 1) % 4;
-    quad(v, cb[i], cb[j], ct[j], ct[i], 1);
+    quad(v, cb[i], ct[i], ct[j], cb[j], 1);
   }
   quad(v, ct[0], ct[3], ct[2], ct[1], 1);
   return new Float32Array(v);
@@ -802,8 +806,12 @@ function upload() {
   const towers = city.buildings || [];
   towerCount = towers.length;
   byId.clear();
-  const inst = new Float32Array(towerCount * 4);
-  towers.forEach((b, i) => { byId.set(b.id, i); inst.set([b.x, b.z, b.h, b.heat], i * 4); });
+  const inst = new Float32Array(towerCount * 5);
+  towers.forEach((b, i) => {
+    byId.set(b.id, i);
+    const footprint = b.scale == null ? 1 : b.scale;
+    inst.set([b.x, b.z, b.h, b.heat, footprint], i * 5);
+  });
   gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
   gl.bufferData(gl.ARRAY_BUFFER, inst, gl.DYNAMIC_DRAW);
   fxData.arr = new Float32Array(towerCount * 4);
@@ -844,15 +852,19 @@ function rebuildFlows() {
   flowCount = 0; pointCount = 0;
   if (selected) {
     const link = (city.links || {})[selected.id] || {};
-    const ids = [...(link.callers || []), ...(link.callees || [])];
-    ids.forEach(id => {
-      const other = (city.buildings || [])[byId.get(id)];
-      if (!other) return;
+    const hops = [
+      ...(link.callees || []).map(id => [selected.id, id]),
+      ...(link.callers || []).map(id => [id, selected.id]),
+    ];
+    hops.forEach(([fromId, toId]) => {
+      const from = fromId === selected.id ? selected : (city.buildings || [])[byId.get(fromId)];
+      const to = toId === selected.id ? selected : (city.buildings || [])[byId.get(toId)];
+      if (!from || !to) return;
       const steps = 24;
       let prev = null;
       for (let i = 0; i <= steps; i++) {
         const t = i / steps;
-        const p = bezier(selected, other, t);
+        const p = bezier(from, to, t);
         points.push(p[0], p[1], p[2], t);
         if (prev) {
           const dx = p[0] - prev[0], dz = p[2] - prev[2];
@@ -893,20 +905,22 @@ function paintFx() {
 }
 function bindTowerAttribs() {
   gl.bindBuffer(gl.ARRAY_BUFFER, towerBuf);
-  attribs(0b11111);
+  attribs(0b111111);
   gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
   gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 12);
   gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 28, 24);
   gl.vertexAttribDivisor(0, 0); gl.vertexAttribDivisor(1, 0); gl.vertexAttribDivisor(2, 0);
   gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
-  gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 16, 0);
+  gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 20, 0);
   gl.vertexAttribDivisor(3, 1);
+  gl.vertexAttribPointer(5, 1, gl.FLOAT, false, 20, 16);
+  gl.vertexAttribDivisor(5, 1);
   gl.bindBuffer(gl.ARRAY_BUFFER, fxBuf);
   gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 16, 0);
   gl.vertexAttribDivisor(4, 1);
 }
 function clearDivisors() {
-  gl.vertexAttribDivisor(3, 0); gl.vertexAttribDivisor(4, 0);
+  gl.vertexAttribDivisor(3, 0); gl.vertexAttribDivisor(4, 0); gl.vertexAttribDivisor(5, 0);
 }
 function drawScene(view, mvp, time, e) {
   const fog = hexToRgb(theme.fog), span = Math.max(cam.dist * 1.4, 18);
@@ -945,12 +959,14 @@ function drawScene(view, mvp, time, e) {
     gl.uniformMatrix4fv(uni.shadow.uMvp, false, mvp);
     gl.uniform1f(uni.shadow.uAlpha, theme.shadow || 0.45);
     gl.bindBuffer(gl.ARRAY_BUFFER, shadowBuf);
-    attribs(0b11001);
+    attribs(0b111001);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
     gl.vertexAttribDivisor(0, 0);
     gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
-    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 20, 0);
     gl.vertexAttribDivisor(3, 1);
+    gl.vertexAttribPointer(5, 1, gl.FLOAT, false, 20, 16);
+    gl.vertexAttribDivisor(5, 1);
     gl.bindBuffer(gl.ARRAY_BUFFER, fxBuf);
     gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 16, 0);
     gl.vertexAttribDivisor(4, 1);
