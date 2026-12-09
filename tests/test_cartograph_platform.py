@@ -413,8 +413,14 @@ def test_console_is_webgl_and_city_has_territories(tmp_path):
     assert "in vec4 sample" not in page
     assert "quad(v, bottom[i], top[i], top[j], bottom[j], 0)" in page
     assert "corner.x * s" in page
-    assert "bezier(from, to, t)" in page
-    assert "[id, selected.id]" in page
+    assert "bezier(from, to, i / 24)" in page
+    assert "[other, selected]" in page
+    assert "function flowReach" in page
+    assert "dist > reach" in page
+    assert "Farther calls, not drawn across the city" in page
+    assert "function advanceParticles" in page
+    assert "const FLOW_PARTICLES = 6" in page
+    assert "ribbon.push" not in page
     graph = tmp_path / "graph.json"
     graph.write_text(json.dumps({
         "directed": True,
