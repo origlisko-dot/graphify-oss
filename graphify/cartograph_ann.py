@@ -55,8 +55,32 @@ class Embedder:
         return _norm(self._encode(texts))
 
 
+# bge-small is the default: 384 dimensions and about 67 MB. The code model
+# jina-embeddings-v2-base-code is the supported alternative (see
+# docs/cartograph-embeddings.md). CARTOGRAPH_EMBED_MODEL selects either one.
+DEFAULT_EMBED_MODEL = "BAAI/bge-small-en-v1.5"
+CODE_EMBED_MODEL = "jinaai/jina-embeddings-v2-base-code"
+
 _EMBEDDER: Embedder | None = None
 _EMBEDDER_TRIED = False
+
+
+def open_embedder(name: str) -> Embedder | None:
+    """Load one fastembed model by name, ignoring the process-wide cache."""
+    try:
+        from fastembed import TextEmbedding
+    except ImportError:
+        return None
+    try:
+        engine = TextEmbedding(name)
+    except Exception:
+        return None
+
+    def _encode(texts: list[str]) -> np.ndarray:
+        rows = [np.asarray(row, dtype=np.float32) for row in engine.embed(texts, batch_size=64)]
+        return np.vstack(rows) if rows else np.zeros((0, 1), dtype=np.float32)
+
+    return Embedder(name, "fastembed", _encode)
 
 
 def load_embedder() -> Embedder | None:
@@ -69,23 +93,8 @@ def load_embedder() -> Embedder | None:
     if url:
         _EMBEDDER = Embedder(model or "openai-compatible", "http", lambda texts: _embed_http(url, model, texts))
         return _EMBEDDER
-    try:
-        from fastembed import TextEmbedding
-    except ImportError:
-        _EMBEDDER = None
-        return None
-    chosen = model or "BAAI/bge-small-en-v1.5"
-    try:
-        engine = TextEmbedding(chosen)
-    except Exception:
-        _EMBEDDER = None
-        return None
-
-    def _encode(texts: list[str]) -> np.ndarray:
-        rows = [np.asarray(row, dtype=np.float32) for row in engine.embed(texts, batch_size=64)]
-        return np.vstack(rows) if rows else np.zeros((0, 1), dtype=np.float32)
-
-    _EMBEDDER = Embedder(chosen, "fastembed", _encode)
+    chosen = model or DEFAULT_EMBED_MODEL
+    _EMBEDDER = open_embedder(chosen)
     return _EMBEDDER
 
 
