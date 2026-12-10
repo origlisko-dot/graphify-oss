@@ -121,13 +121,15 @@ graphify-mcp --graph graphify-out/graph.json
 cartograph serve --graph graphify-out/graph.json
 ```
 
-Streamable HTTP for a shared or remote client. The API key is required if you bind beyond localhost. OAuth is not implemented; send `Authorization: Bearer <key>` or `X-API-Key`.
+Streamable HTTP for a shared or remote client. Set an API key if you bind beyond localhost. Send `Authorization: Bearer <key>` or `X-API-Key`. Add `--oauth` for OAuth 2.1 with PKCE; the API key still approves a new client.
 
 ```bash
 cartograph serve --transport http --host 127.0.0.1 --port 8080 --api-key "$CARTOGRAPH_API_KEY"
 ```
 
 A one-page console is at `http://127.0.0.1:8080/cartograph`. `POST /hooks/reindex` (same API key, or header `X-Cartograph-Dry-Run: 1` to preview) runs `graphify update` on the repo. `graphify watch .` still rebuilds on local edits.
+
+`cartograph install all` writes the Claude Code, Cursor, and Codex config below. The snippets are the same files, if you would rather paste them.
 
 **Claude Code** (`.mcp.json` in the project, or `~/.claude.json`):
 
@@ -205,7 +207,19 @@ OAuth 2.1 (authorization code + PKCE, dynamic client registration) is enabled wi
 
 ## City map, activity, and daily refresh
 
-Open `http://127.0.0.1:8080/cartograph` after `cartograph serve --transport http`. The console is a WebGL code city: communities are rounded districts with streets between them, files are lots, and symbols are beveled towers on a grid. Height is how connected a symbol is. Color runs from quiet (tested, little churn) to deep amber (untested, churned, or an architecture-rule break). Three themes — Midnight neon, Blueprint, and Daylight — share that risk scale, and it stays separable for protan, deutan, and tritan vision. Drag to orbit, scroll to zoom, and click a tower to keep the nearby callers and callees bright. Six particles travel each of those short call arcs, brightening in the middle of the flight and fading at each tower. A call whose other tower sits outside that neighborhood is named in the panel and is not drawn across the city. The activity tab pulses the towers an agent touches; memory reads use their own color. `CARTOGRAPH_ACTIVITY=0` turns recording off, and secrets in arguments are redacted. The same page is what the static GitHub Pages export embeds. It vendors no libraries.
+Open `http://127.0.0.1:8080/cartograph` after `cartograph serve --transport http`.
+
+<p align="center">
+  <img src="docs/cartograph/city-midnight.png" alt="Cartograph code city in the Midnight theme: rounded districts, beveled towers, and a risk legend" width="900">
+</p>
+<p align="center">
+  <img src="docs/cartograph/city-daylight.png" alt="The same city in the Daylight theme" width="900">
+</p>
+<p align="center">
+  <img src="docs/cartograph/activity.png" alt="Activity panel: cyan memory lines, violet call lines, amber impact, and the session scrubber" width="900">
+</p>
+
+The console is a WebGL code city: communities are rounded districts with streets between them, files are lots, and symbols are beveled towers on a grid. Height is how connected a symbol is. Color runs from quiet (tested, little churn) to deep amber (untested, churned, or an architecture-rule break). Three themes — Midnight neon, Blueprint, and Daylight — share that risk scale, and it stays separable for protan, deutan, and tritan vision. Drag to orbit, scroll to zoom, and click a tower to keep the nearby callers and callees bright. Six particles travel each of those short call arcs, brightening in the middle of the flight and fading at each tower. A call whose other tower sits outside that neighborhood is named in the panel and is not drawn across the city. The activity tab pulses the towers an agent touches: cyan for memory, violet for calls, amber for impact, with a scrubber to replay the session. `CARTOGRAPH_ACTIVITY=0` turns recording off, and secrets in arguments are redacted. The same page is what the static GitHub Pages export embeds. It vendors no libraries.
 
 `graphify_find` with `semantic: true` fuses lexical matches, degree, and an HNSW index. With `fastembed` installed the index uses the ONNX model `BAAI/bge-small-en-v1.5`. On this repository's 30,275-node graph it scored 6/20 hand-written code questions at hit@10, against 10/20 for `jinaai/jina-embeddings-v2-base-code`, which is a 0.64 GB download and about three times slower to embed. The smaller model stays the default. `CARTOGRAPH_EMBED_MODEL` selects the code model. Numbers are in [docs/cartograph-embeddings.md](docs/cartograph-embeddings.md). `CARTOGRAPH_EMBED_URL` points at an OpenAI-compatible embeddings endpoint instead. `graphify_similar` returns neighbors of one node. Without a model, both fall back to trigram vectors. The index lives in `.cartograph/ann` and only re-embeds nodes whose text changed.
 
@@ -237,6 +251,28 @@ cartograph serve --from-remote owner/repo
 ```
 
 `setup_status` and `graph_stats` with `format=json` include `last_refresh`. `cartograph pr-impact file.py` prints a deterministic impact comment. `cartograph check` enforces `.cartograph/rules.json` plus import cycles.
+
+Packaging and a GHCR publish workflow are in [docs/cartograph-release.md](docs/cartograph-release.md). `python -m build` produces the `graphifyy` sdist and wheel. The container is `cartograph`. Nothing in that document uploads to PyPI.
+
+### Compared with hosted Graphify
+
+Cartograph is not affiliated with Graphify Labs. The hosted product is a service. This fork is the Apache-2.0 engine plus a server you run.
+
+| | Hosted Graphify | Cartograph |
+| --- | --- | --- |
+| Run it yourself | Account on their service | `cartograph serve` on your machine, or the Docker image |
+| MCP tool names | Hosted surface | Same hosted names, plus the local `graphify-mcp` tools |
+| Memory | Their store | Local SQLite. A note is a suggestion until someone keeps it |
+| Workspaces and more than one repo | Yes | Yes. `repository_id` picks one when several are registered |
+| OAuth 2.1 and an API key | Their auth | `--oauth` (PKCE, dynamic registration) and `CARTOGRAPH_API_KEY` |
+| Code city | Their UI | WebGL city, three themes, live pulses, session replay |
+| Semantic search | Their embeddings | Optional `fastembed`. Default `bge-small`; code model is opt-in |
+| Freshness | Always on | `graphify watch`, push webhooks, in-process cron, daily GitHub Action |
+| Read a graph you did not index | Their cloud | `cartograph serve --from-remote owner/repo` |
+| Impact and tests | Their review tools | `graphify_impact`, `graphify_tests_for`, `cartograph pr-impact` |
+| Architecture rules | Their checks | `.cartograph/rules.json` via `cartograph check` |
+| Sentry, Jira, and the rest of their connectors | Yes | Not in this fork |
+| License | Their terms | Apache-2.0. Upstream copyright stays in `NOTICE` |
 
 ---
 
