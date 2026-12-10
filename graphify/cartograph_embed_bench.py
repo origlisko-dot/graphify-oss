@@ -10,6 +10,7 @@ the symbol's name. Nothing here downloads a model unless you run it.
 
 from __future__ import annotations
 
+import math
 import time
 from pathlib import Path
 
@@ -216,11 +217,288 @@ def evaluate(files: list[str], labels: list[str], texts: list[str], models: list
     return {"models": out}
 
 
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    rank = max(0, math.ceil(pct / 100 * len(ordered)) - 1)
+    return ordered[min(rank, len(ordered) - 1)]
+
+
+def _is_hit(graph, nid: str, query: dict) -> bool:
+    if nid not in graph:
+        return False
+    data = graph.nodes[nid]
+    source = str(data.get("source_file") or "")
+    label = bare_label(data.get("label"))
+    return query["file"] in source and label in query["labels"]
+
+
+def _score_orders(graph, orders: list[list[str]]) -> dict:
+    hit = 0
+    mrr = 0.0
+    misses = []
+    for order, query in zip(orders, QUERIES):
+        found = False
+        for rank, nid in enumerate(order, start=1):
+            if _is_hit(graph, nid, query):
+                hit += 1
+                mrr += 1.0 / rank
+                found = True
+                break
+        if not found:
+            misses.append(query["labels"][0])
+    return {
+        "hit_at_10": hit,
+        "queries": len(QUERIES),
+        "mrr": round(mrr / len(QUERIES), 4) if QUERIES else 0.0,
+        "misses": misses,
+    }
+
+
+def _time_queries(fn) -> dict:
+    for query in QUERIES[:3]:
+        fn(query["query"])
+    samples = []
+    orders = []
+    for _round in range(5):
+        round_orders = []
+        for query in QUERIES:
+            started = time.perf_counter()
+            order = fn(query["query"])
+            samples.append((time.perf_counter() - started) * 1000)
+            round_orders.append(order)
+        orders = round_orders
+    return {
+        "orders": orders,
+        "p50_ms": round(_percentile(samples, 50), 3),
+        "p95_ms": round(_percentile(samples, 95), 3),
+    }
+
+
+def _legacy_rows(graph) -> tuple[list[str], list[str]]:
+    ids: list[str] = []
+    texts: list[str] = []
+    for nid, data in graph.nodes(data=True):
+        text = node_text(data)
+        if not text:
+            continue
+        ids.append(str(nid))
+        texts.append(text)
+    return ids, texts
+
+
+def run_retrieval(graph, root: Path, *, repeats_note: str = "5 passes over the 20 questions after 3 warmups") -> dict:
+    """Score the published questions on legacy text, rich ANN, BM25, hybrid, and rerank.
+
+    Hit@10 for the ANN rows is brute-force cosine, matching the earlier
+    comparison. Latency is the production path (usearch or brute fallback,
+    plus FTS). The index is written under ``root/.cartograph/ann``.
+    """
+    import os
+
+    os.environ.pop("CARTOGRAPH_RERANK", None)
+    from graphify.cartograph_ann import (
+        POOL,
+        AnnStore,
+        load_reranker,
+        load_store,
+        open_embedder,
+        rank_nodes,
+        sync_index,
+    )
+    from graphify.cartograph_lexical import LexicalIndex
+
+    missing = []
+    files = []
+    labels = []
+    for _nid, data in graph.nodes(data=True):
+        files.append(str(data.get("source_file") or ""))
+        labels.append(bare_label(data.get("label")))
+    missing = missing_targets(files, labels)
+    if missing:
+        raise RuntimeError(f"graph is missing benchmark targets: {missing}")
+
+    embedder = open_embedder(DEFAULT_EMBED_MODEL)
+    if embedder is None:
+        raise RuntimeError(f"could not load {DEFAULT_EMBED_MODEL}; pip install fastembed")
+    # Reuse this session for query vectors so latency is not a second model load.
+    import graphify.cartograph_ann as _ann
+    _ann._EMBEDDER = embedder
+    _ann._EMBEDDER_TRIED = True
+
+    legacy_ids, legacy_texts = _legacy_rows(graph)
+    print(f"embedding {len(legacy_texts)} legacy documents", flush=True)
+    started = time.perf_counter()
+    legacy_vectors = embedder.embed(legacy_texts)
+    legacy_embed_s = time.perf_counter() - started
+    index_started = time.perf_counter()
+    legacy_store = AnnStore(legacy_ids, legacy_vectors, f"fastembed:{DEFAULT_EMBED_MODEL}", {})
+    legacy_index_s = time.perf_counter() - index_started
+    query_vecs = embedder.embed([item["query"] for item in QUERIES])
+    brute_orders = []
+    for row, _query in enumerate(QUERIES):
+        picked = top_k(legacy_vectors, query_vecs[row], 10)
+        brute_orders.append([legacy_ids[index] for index in picked])
+    legacy_brute = _score_orders(graph, brute_orders)
+
+    def _legacy_search(query: str) -> list[str]:
+        vector = embedder.embed([query])[0]
+        return [nid for nid, _dist in legacy_store.search(vector, 10)]
+
+    legacy_timed = _time_queries(_legacy_search)
+    legacy_scored = _score_orders(graph, legacy_timed.pop("orders"))
+
+    ann_dir = root / ".cartograph" / "ann"
+    if ann_dir.exists():
+        import shutil
+        shutil.rmtree(ann_dir)
+    print("building the rich index", flush=True)
+    full = sync_index(graph, root, embedder=embedder)
+    store = load_store(root)
+    lexical = LexicalIndex(ann_dir / "lexical.db")
+    if store is None:
+        raise RuntimeError("rich index was not written")
+
+    def _ids(mode: str, query: str, *, rerank: bool = False) -> list[str]:
+        ranked, _backend = rank_nodes(
+            graph,
+            query,
+            root=root,
+            store=store,
+            lexical=lexical,
+            mode=mode,
+            limit=10,
+            pool=POOL,
+            rerank=rerank,
+        )
+        return [nid for nid, _score in ranked]
+
+    print("timing rich ANN", flush=True)
+    rich_timed = _time_queries(lambda query: _ids("ann", query))
+    rich_scored = _score_orders(graph, rich_timed.pop("orders"))
+    # Brute-force rich ANN, same hit rule as the legacy comparison.
+    rich_queries = embedder.embed([item["query"] for item in QUERIES])
+    rich_brute_orders = []
+    for row, _query in enumerate(QUERIES):
+        found = store.brute(rich_queries[row], 10)
+        rich_brute_orders.append([nid for nid, _dist in found])
+    rich_brute = _score_orders(graph, rich_brute_orders)
+
+    print("timing BM25", flush=True)
+    bm25_timed = _time_queries(lambda query: _ids("bm25", query))
+    bm25_scored = _score_orders(graph, bm25_timed.pop("orders"))
+
+    print("timing hybrid", flush=True)
+    hybrid_timed = _time_queries(lambda query: _ids("hybrid", query))
+    hybrid_scored = _score_orders(graph, hybrid_timed.pop("orders"))
+
+    print("timing hybrid+rerank", flush=True)
+    rerank_ready = load_reranker() is not None
+    if rerank_ready:
+        rerank_timed = _time_queries(lambda query: _ids("hybrid_rerank", query, rerank=True))
+        rerank_scored = _score_orders(graph, rerank_timed.pop("orders"))
+    else:
+        rerank_timed = {"p50_ms": None, "p95_ms": None}
+        rerank_scored = {"hit_at_10": None, "mrr": None, "misses": ["reranker_unavailable"]}
+
+    print("timing refresh", flush=True)
+    quiet = sync_index(graph, root, embedder=embedder)
+    probe = _touch_one_symbol(graph, root)
+    try:
+        changed = sync_index(graph, root, embedder=embedder)
+    finally:
+        if probe.get("path"):
+            Path(probe["path"]).write_text(probe["original"], encoding="utf-8")
+    probe = {key: value for key, value in probe.items() if key != "original"}
+
+    def _row(name: str, scored: dict, timed: dict, build_s: float | None) -> dict:
+        return {
+            "system": name,
+            "hit_at_10": scored["hit_at_10"],
+            "mrr": scored["mrr"],
+            "p50_ms": timed["p50_ms"],
+            "p95_ms": timed["p95_ms"],
+            "index_build_s": None if build_s is None else round(build_s, 2),
+            "misses": scored["misses"],
+        }
+
+    rich_build = full["documents_s"] + full["embed_s"] + full["index_s"]
+    return {
+        "graph_nodes": graph.number_of_nodes(),
+        "indexed_documents": full["documents"],
+        "latency": repeats_note,
+        "legacy_brute": legacy_brute,
+        "rich_brute": rich_brute,
+        "rows": [
+            _row("old bge-small", legacy_scored, {"p50_ms": legacy_timed["p50_ms"], "p95_ms": legacy_timed["p95_ms"]}, legacy_embed_s + legacy_index_s),
+            _row("rich ANN", rich_scored, rich_timed, rich_build),
+            _row("BM25", bm25_scored, bm25_timed, full["documents_s"] + full["lexical_s"]),
+            _row("hybrid", hybrid_scored, hybrid_timed, full["elapsed_s"]),
+            _row("hybrid+rerank", rerank_scored, rerank_timed, full["elapsed_s"]),
+        ],
+        "legacy_brute_hit_at_10": legacy_brute["hit_at_10"],
+        "legacy_brute_mrr": legacy_brute["mrr"],
+        "rich_brute_hit_at_10": rich_brute["hit_at_10"],
+        "rich_brute_mrr": rich_brute["mrr"],
+        "full_rebuild": full,
+        "no_change": quiet,
+        "one_file": {"probe": probe, "sync": changed},
+    }
+
+
+def _touch_one_symbol(graph, root: Path) -> dict:
+    """Insert one comment into a symbol excerpt, so a single hash changes."""
+    from graphify.cartograph_text import is_file_node
+
+    for nid, data in graph.nodes(data=True):
+        if is_file_node(data) or str(data.get("file_type") or "") != "code":
+            continue
+        source = str(data.get("source_file") or "")
+        if not source.endswith("cartograph_ann.py"):
+            continue
+        path = root / source
+        if not path.is_file():
+            continue
+        original = path.read_text(encoding="utf-8")
+        needle = "def node_text("
+        if needle not in original:
+            continue
+        updated = original.replace(needle, needle + "\n    # refresh-probe\n", 1)
+        path.write_text(updated, encoding="utf-8")
+        return {"path": str(path), "original": original, "node": str(nid)}
+    return {"path": None}
+
+
 def main() -> None:
     import json
     import sys
 
-    path = Path(sys.argv[1] if len(sys.argv) > 1 else "graphify-out/graph.json")
+    args = sys.argv[1:]
+    if "--hybrid" in args:
+        from graphify.serve import _read_graph
+
+        root = Path.cwd()
+        positional: list[str] = []
+        skip_next = False
+        for item in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if item == "--root":
+                skip_next = True
+                root = Path(args[args.index("--root") + 1])
+                continue
+            if item.startswith("--"):
+                continue
+            positional.append(item)
+        path = Path(positional[0] if positional else "graphify-out/graph.json")
+        graph = _read_graph(str(path))
+        print(f"retrieval benchmark on {path} ({graph.number_of_nodes()} nodes), source {root}", flush=True)
+        report = run_retrieval(graph, root)
+        print(json.dumps(report, indent=2))
+        return
+    path = Path(args[0] if args else "graphify-out/graph.json")
     payload = json.loads(path.read_text(encoding="utf-8"))
     ids, files, texts, labels = corpus_from_nodelink(payload)
     print(f"corpus {len(ids)} nodes from {path}", flush=True)

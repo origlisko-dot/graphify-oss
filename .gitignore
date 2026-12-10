@@ -13,6 +13,7 @@ build/
 *.so
 *.egg
 .graphify/
+.cartograph/
 graphify-out/
 .graphify_*.json
 .graphify_python

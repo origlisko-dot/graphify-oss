@@ -457,6 +457,34 @@ def _init_memory(con: sqlite3.Connection) -> bool:
         """
     )
     try:
+        version = int(con.execute("PRAGMA user_version").fetchone()[0])
+    except (sqlite3.OperationalError, TypeError, ValueError):
+        version = 0
+    if version < 1:
+        # Rebuild so camelCase and snake_case in older notes are split the same way as new ones.
+        try:
+            con.execute("DROP TABLE IF EXISTS memories_fts")
+            con.execute(
+                "CREATE VIRTUAL TABLE memories_fts USING fts5(memory_id UNINDEXED, text, tags, tokenize = 'porter unicode61')"
+            )
+        except sqlite3.OperationalError:
+            return False
+        from graphify.cartograph_text import expand_identifiers
+
+        for row in con.execute("SELECT id, text, tags FROM memories"):
+            try:
+                tag_list = json.loads(row["tags"] or "[]")
+            except json.JSONDecodeError:
+                tag_list = []
+            tag_text = " ".join(tag_list) if isinstance(tag_list, list) else ""
+            con.execute(
+                "INSERT INTO memories_fts (memory_id, text, tags) VALUES (?, ?, ?)",
+                (row["id"], expand_identifiers(row["text"] or ""), tag_text),
+            )
+        con.execute("PRAGMA user_version = 1")
+        con.commit()
+        return True
+    try:
         con.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(memory_id UNINDEXED, text, tags)"
         )
@@ -563,9 +591,11 @@ def remember(
                     (memory_id, kind, value, sha),
                 )
         if has_fts:
+            from graphify.cartograph_text import expand_identifiers
+
             con.execute(
                 "INSERT INTO memories_fts (memory_id, text, tags) VALUES (?, ?, ?)",
-                (memory_id, body, " ".join(tag_list)),
+                (memory_id, expand_identifiers(body), " ".join(tag_list)),
             )
         con.commit()
     finally:
@@ -654,9 +684,11 @@ def _stale(root: Path | None, anchors: list[dict]) -> bool:
 
 
 def _score_memory(memory: dict, query: str, paths: list[str], symbols: list[str]) -> float:
-    query_tokens = set(_TOKEN_RE.findall(query.lower()))
-    text_tokens = set(_TOKEN_RE.findall(memory["text"].lower()))
-    overlap = (len(query_tokens & text_tokens) / len(query_tokens)) if query_tokens else 0.0
+    from graphify.cartograph_text import query_tokens
+
+    query_set = set(query_tokens(query))
+    text_set = set(query_tokens(memory["text"]))
+    overlap = (len(query_set & text_set) / len(query_set)) if query_set else 0.0
     anchor_paths = {a["value"] for a in memory["anchors"] if a["kind"] == "path"}
     anchor_symbols = {a["value"] for a in memory["anchors"] if a["kind"] == "symbol"}
     if paths and anchor_paths.intersection(paths):
@@ -666,6 +698,70 @@ def _score_memory(memory: dict, query: str, paths: list[str], symbols: list[str]
     if memory["status"] == "suggested":
         overlap *= 0.85
     return overlap
+
+
+def _memory_ann_ids(con: sqlite3.Connection, memories: list[dict], query: str) -> list[str]:
+    """Cosine order of memory texts. Empty when no embedding model is installed."""
+    if not memories or not (query or "").strip():
+        return []
+    try:
+        import numpy as np
+
+        from graphify.cartograph_ann import load_embedder
+
+        embedder = load_embedder()
+        if embedder is None:
+            return []
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_vec (
+                id TEXT PRIMARY KEY,
+                text_hash TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                vector BLOB NOT NULL
+            )
+            """
+        )
+        query_vec = np.asarray(embedder.embed([query])[0], dtype=np.float32)
+        dim = int(query_vec.shape[0])
+        vectors: list[np.ndarray | None] = []
+        missing: list[tuple[int, dict, str]] = []
+        for index, memory in enumerate(memories):
+            digest = hashlib.sha256(memory["text"].encode("utf-8")).hexdigest()
+            cached = con.execute(
+                "SELECT text_hash, dim, vector FROM memory_vec WHERE id = ?",
+                (memory["id"],),
+            ).fetchone()
+            if cached and cached["text_hash"] == digest and int(cached["dim"]) == dim:
+                vec = np.frombuffer(bytes(cached["vector"]), dtype=np.float32).copy()
+                if vec.shape[0] == dim:
+                    vectors.append(vec)
+                    continue
+            vectors.append(None)
+            missing.append((index, memory, digest))
+        if missing:
+            embedded = embedder.embed([item[1]["text"] for item in missing])
+            for cursor, (index, memory, digest) in enumerate(missing):
+                vec = np.asarray(embedded[cursor], dtype=np.float32)
+                vectors[index] = vec
+                con.execute("DELETE FROM memory_vec WHERE id = ?", (memory["id"],))
+                con.execute(
+                    "INSERT INTO memory_vec (id, text_hash, dim, vector) VALUES (?, ?, ?, ?)",
+                    (memory["id"], digest, dim, vec.tobytes()),
+                )
+            con.commit()
+        if any(vec is None for vec in vectors):
+            return []
+        matrix = np.vstack(vectors)
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        matrix = matrix / norms
+        query_norm = float(np.linalg.norm(query_vec) or 1.0)
+        scores = matrix @ (query_vec / query_norm)
+        order = np.argsort(-scores)
+        return [memories[int(index)]["id"] for index in order[:50]]
+    except Exception:
+        return []
 
 
 def recall(
@@ -689,25 +785,36 @@ def recall(
     try:
         has_fts = _init_memory(con)
         ids: list[str] | None = None
-        tokens = _TOKEN_RE.findall(query or "")
+        from graphify.cartograph_text import query_tokens
+
+        tokens = query_tokens(query or "")
         if tokens and has_fts:
-            match = " AND ".join(f'"{token}"' for token in tokens)
+            match = " OR ".join(f'"{token}"' for token in tokens)
             try:
                 ids = [
                     row["memory_id"]
                     for row in con.execute(
-                        "SELECT memory_id FROM memories_fts WHERE memories_fts MATCH ?",
+                        "SELECT memory_id FROM memories_fts WHERE memories_fts MATCH ? ORDER BY bm25(memories_fts) LIMIT 50",
                         (match,),
                     ).fetchall()
                 ]
             except sqlite3.OperationalError:
                 ids = None
         memories = _load_memories(con, ids)
+        ann_ids = _memory_ann_ids(con, memories, query or "")
     finally:
         con.close()
+    from graphify.cartograph_ann import rrf_fuse
+
+    overlap_ids = [
+        memory["id"]
+        for memory in sorted(memories, key=lambda item: (-_score_memory(item, query or "", [], []), item["id"]))
+    ]
+    fused = dict(rrf_fuse(ids or [], overlap_ids, ann_ids, limit=max(limit, len(memories) or 1)))
     ranked = []
     for memory in memories:
-        score = _score_memory(memory, query or "", paths, symbols)
+        lexical = _score_memory(memory, query or "", paths, symbols)
+        score = fused.get(memory["id"], 0.0) + max(0.0, lexical)
         if query and score <= 0 and ids is None:
             continue
         if query and ids is not None and score <= 0 and memory["id"] not in (ids or []):
@@ -1679,10 +1786,13 @@ def _dispatch_impl(
         fragment = str(arguments.get("query") or arguments.get("name") or arguments.get("fragment") or "").strip()
         if not fragment:
             return _dump({"error": "missing_query", "summary": "Provide a name fragment."})
-        if _bool_arg(arguments, "semantic", False):
+        mode = arguments.get("mode")
+        if mode not in {"ann", "bm25", "hybrid", "hybrid_rerank"}:
+            mode = None
+        if _bool_arg(arguments, "semantic", False) or mode:
             from graphify.cartograph_ann import semantic_hits
 
-            hits, backend = semantic_hits(graph, fragment, root=root)
+            hits, backend = semantic_hits(graph, fragment, root=root, mode=mode)
             resolved = "semantic" if hits else None
             for hit in hits:
                 hit["backend"] = backend
@@ -2081,7 +2191,7 @@ def hosted_tool_specs() -> list[dict]:
             "Explain Cartograph setup, repositories, tools, or troubleshooting.",
             {"topic": {"type": "string", "enum": ["setup", "plan", "repositories", "tools", "troubleshooting"], "default": "tools"}},
         ),
-        spec("graphify_find", "Find symbols by name. semantic=true fuses an ANN embedding index with lexical rank and degree.", {"name": symbol, "query": {"type": "string"}, "semantic": {"type": "boolean", "default": False}, "repository_id": repo, "token_budget": budget}),
+        spec("graphify_find", "Find symbols by name. semantic=true fuses BM25 over the indexed symbol text with an ANN embedding index.", {"name": symbol, "query": {"type": "string"}, "semantic": {"type": "boolean", "default": False}, "repository_id": repo, "token_budget": budget}),
         spec("search", "Search symbols and return their ids. Pair with fetch.", {"query": {"type": "string"}, "repository_id": repo}, ["query"]),
         spec("fetch", "Return one symbol's definition and immediate neighbors by id.", {"id": {"type": "string"}, "repository_id": repo}, ["id"]),
         spec("graphify_node", "Return a symbol's definition, source snippet, and immediate neighbors. Refuses ambiguous names.", {"symbol": symbol, "repository_id": repo, "token_budget": budget}, ["symbol"]),
