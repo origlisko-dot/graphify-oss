@@ -51,7 +51,8 @@ python -m graphify.cartograph_embed_bench graphify-out/graph.json
 The short text above is why both models miss at least half the questions.
 The index now stores, for each symbol, one document: kind, name, qualified
 name, signature, docstring or leading comment, the body excerpt (the first
-20 lines after the signature and docstring, capped at 600 characters), the
+20 lines after the signature and docstring, capped at 600 characters, and
+stopping at the next definition in the file), the
 repo-relative path, and up to five caller names and five callee names.
 CamelCase and snake_case identifiers in that text are also split into words.
 Rationale nodes are not separate rows; their text is attached to the symbol
@@ -69,7 +70,7 @@ resolves. `graphify_find` with `semantic` true, `graphify_similar`, and
 
 `Xenova/ms-marco-MiniLM-L-6-v2` can rerank the fused top 50. It is off
 unless `CARTOGRAPH_RERANK=1` (or `mode` is `hybrid_rerank`). On this run it
-was slower and did not raise hit@10, so it stays off.
+raised hit@10 by one and its p95 was 2.2 s, so it stays off.
 
 Measured on the same published graph (30,275 nodes, `built_at_commit`
 `0cc323d8`, source excerpts read from that commit so line numbers match).
@@ -84,17 +85,17 @@ the same misses.
 
 | | hit@10 | MRR | p50 | p95 | index build |
 | --- | --- | --- | --- | --- | --- |
-| old bge-small, brute force | 6 / 20 | 0.167 | not timed | not timed | 155 s |
-| old bge-small, usearch | 5 / 20 | 0.150 | 4.2 ms | 5.7 ms | 155 s |
-| rich text, brute force | 14 / 20 | 0.458 | not timed | not timed | 1,809 s |
-| rich text, usearch | 11 / 20 | 0.373 | 3.6 ms | 4.5 ms | 1,809 s |
-| BM25 | 16 / 20 | 0.507 | 5.8 ms | 16.7 ms | 5.0 s |
-| hybrid | 16 / 20 | 0.519 | 10.3 ms | 21.2 ms | 1,810 s |
-| hybrid + rerank | 15 / 20 | 0.525 | 2,007 ms | 2,375 ms | same index |
+| old bge-small, brute force | 6 / 20 | 0.167 | not timed | not timed | 159 s |
+| old bge-small, usearch | 5 / 20 | 0.150 | 3.943 ms | 4.933 ms | 159 s |
+| rich text, brute force | 16 / 20 | 0.479 | not timed | not timed | 1,790 s |
+| rich text, usearch | 13 / 20 | 0.369 | 3.909 ms | 4.876 ms | 1,790 s |
+| BM25 | 17 / 20 | 0.583 | 4.790 ms | 15.957 ms | 4.62 s |
+| hybrid | 16 / 20 | 0.594 | 9.771 ms | 20.927 ms | 1,791 s |
+| hybrid + rerank | 17 / 20 | 0.551 | 1,960 ms | 2,218 ms | same index |
 
-Hybrid misses `redact`, `build_city`, `export_static`, and `start_scheduler`.
-The 1,810 s build is 4.5 s to assemble documents, 1,803 s to embed them,
-1.8 s to build usearch, and 0.5 s to build FTS. The process sat at about
+Hybrid misses `redact`, `build_city`, `fetch_remote_graph`, and `start_scheduler`.
+The 1,791 s build is 4.1 s to assemble documents, 1,784 s to embed them,
+2.0 s to build usearch, and 0.5 s to build FTS. The process sat at about
 four CPU cores. Query latency for hybrid, rerank excluded, is under 50 ms
 at the 95th percentile.
 
@@ -104,12 +105,12 @@ FTS.
 
 | | time | documents embedded |
 | --- | --- | --- |
-| full rebuild | 1,810 s | 21,909 |
-| no change | 4.83 s | 0 |
-| one file (`graphify/cartograph_ann.py`, 34 documents) | 6.85 s | 34 |
+| full rebuild | 1,791 s | 21,909 |
+| no change | 4.46 s | 0 |
+| one file (`graphify/cartograph_ann.py`, 33 documents) | 6.43 s | 33 |
 
 The one-file edit inserted a comment into `node_text`, which shifted the
-text under later line numbers in that file, so 34 documents changed. The
+text under later line numbers in that file, so 33 documents changed. The
 file was restored afterward. The no-change pass only re-reads sources and
 compares hashes.
 

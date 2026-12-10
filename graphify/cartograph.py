@@ -707,17 +707,26 @@ def _memory_ann_ids(con: sqlite3.Connection, memories: list[dict], query: str) -
     try:
         import numpy as np
 
-        from graphify.cartograph_ann import load_embedder
+        from graphify.cartograph_ann import _backend_name, load_embedder
 
         embedder = load_embedder()
         if embedder is None:
             return []
+        model = _backend_name(embedder)
+        existing = con.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memory_vec'"
+        ).fetchone()
+        if existing:
+            columns = [row[1] for row in con.execute("PRAGMA table_info(memory_vec)")]
+            if "model" not in columns:
+                con.execute("DROP TABLE memory_vec")
         con.execute(
             """
             CREATE TABLE IF NOT EXISTS memory_vec (
                 id TEXT PRIMARY KEY,
                 text_hash TEXT NOT NULL,
                 dim INTEGER NOT NULL,
+                model TEXT NOT NULL,
                 vector BLOB NOT NULL
             )
             """
@@ -729,10 +738,15 @@ def _memory_ann_ids(con: sqlite3.Connection, memories: list[dict], query: str) -
         for index, memory in enumerate(memories):
             digest = hashlib.sha256(memory["text"].encode("utf-8")).hexdigest()
             cached = con.execute(
-                "SELECT text_hash, dim, vector FROM memory_vec WHERE id = ?",
+                "SELECT text_hash, dim, model, vector FROM memory_vec WHERE id = ?",
                 (memory["id"],),
             ).fetchone()
-            if cached and cached["text_hash"] == digest and int(cached["dim"]) == dim:
+            if (
+                cached
+                and cached["text_hash"] == digest
+                and int(cached["dim"]) == dim
+                and cached["model"] == model
+            ):
                 vec = np.frombuffer(bytes(cached["vector"]), dtype=np.float32).copy()
                 if vec.shape[0] == dim:
                     vectors.append(vec)
@@ -746,8 +760,8 @@ def _memory_ann_ids(con: sqlite3.Connection, memories: list[dict], query: str) -
                 vectors[index] = vec
                 con.execute("DELETE FROM memory_vec WHERE id = ?", (memory["id"],))
                 con.execute(
-                    "INSERT INTO memory_vec (id, text_hash, dim, vector) VALUES (?, ?, ?, ?)",
-                    (memory["id"], digest, dim, vec.tobytes()),
+                    "INSERT INTO memory_vec (id, text_hash, dim, model, vector) VALUES (?, ?, ?, ?, ?)",
+                    (memory["id"], digest, dim, model, vec.tobytes()),
                 )
             con.commit()
         if any(vec is None for vec in vectors):
@@ -800,8 +814,14 @@ def recall(
                 ]
             except sqlite3.OperationalError:
                 ids = None
-        memories = _load_memories(con, ids)
-        ann_ids = _memory_ann_ids(con, memories, query or "")
+        # ANN ranks every kept note, not only the BM25 shortlist, then the two lists are fused.
+        pool = _load_memories(con, None)
+        ann_ids = _memory_ann_ids(con, pool, query or "")
+        if ids is None:
+            memories = pool
+        else:
+            wanted = set(ids) | set(ann_ids)
+            memories = [memory for memory in pool if memory["id"] in wanted]
     finally:
         con.close()
     from graphify.cartograph_ann import rrf_fuse
