@@ -168,10 +168,17 @@ _PAGE = r"""
   .panel { display: none; }
   .panel.active { display: block; }
   .lede { color: var(--muted); font-size: 13px; }
+  #scrubber { display: flex; align-items: center; gap: 8px; margin: 8px 0 4px; }
+  #scrub { flex: 1; accent-color: #8B7CFF; }
+  #scrub-play { font: inherit; font-weight: 650; border: 1px solid var(--line); background: transparent; color: var(--text); border-radius: 999px; padding: 4px 10px; cursor: pointer; }
+  #scrub-label { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; min-width: 4.5em; }
   #timeline { list-style: none; padding: 0; margin: 0; }
   #timeline li { border-bottom: 1px solid var(--line); padding: 10px 0; }
+  #timeline li.current { background: color-mix(in srgb, var(--text) 8%, transparent); }
   #timeline time { color: var(--muted); font-variant-numeric: tabular-nums; }
-  #timeline .mem { color: var(--memory, #B8F3FF); }
+  #timeline .memory { color: #5CFFF2; }
+  #timeline .call { color: #8B7CFF; }
+  #timeline .impact { color: #FFB020; }
   pre { white-space: pre-wrap; font: 12px/1.45 ui-monospace, "SFMono-Regular", monospace; color: var(--text); }
   #ask-btn { margin-top: 8px; background: var(--accent); color: var(--accent-text); border: 0; border-radius: 999px; padding: 8px 14px; font: inherit; font-weight: 650; cursor: pointer; }
   #labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
@@ -235,7 +242,12 @@ _PAGE = r"""
       <pre id="ask-body"></pre>
     </section>
     <section id="activity" class="panel">
-      <p id="activity-summary" class="lede">Agent tool calls land here and pulse on the map.</p>
+      <p id="activity-summary" class="lede">Agent tool calls land here and pulse on the map. Cyan is memory, violet is a call, amber is impact.</p>
+      <div id="scrubber">
+        <button type="button" id="scrub-play">Play</button>
+        <input id="scrub" type="range" min="0" max="0" value="0" aria-label="Replay the session">
+        <span id="scrub-label">Live</span>
+      </div>
       <ol id="timeline"></ol>
     </section>
   </aside>
@@ -254,6 +266,8 @@ let city = BOOT && BOOT.city;
 const byId = new Map();
 const cam = {yaw: 0.62, pitch: 0.98, dist: 48, tx: 0, tz: 0, fyaw: 0.62, fpitch: 0.98, fdist: 48, ftx: 0, ftz: 0};
 let selected = null, hoverId = null, focus = new Set(), pulses = new Map();
+const activityEvents = [];
+let followLive = true, replayHold = false, playTimer = 0;
 let dragging = false, last = null, idle = 0, built = false;
 let towerCount = 0, themeId = "midnight", theme = THEMES.midnight || {};
 let fps = 0, frames = 0, fpsStamp = 0;
@@ -305,7 +319,9 @@ function paintLegend() {
     [theme.mid, "Rising churn, or a thin test story"],
     [theme.risk, "Untested, churned, or a rule break"],
     [theme.accent, "Selected tower and its calls"],
-    [theme.memory, "Memory read or write"],
+    ["#5CFFF2", "Memory, in cyan"],
+    ["#8B7CFF", "A call, in violet"],
+    ["#FFB020", "Impact, in amber"],
   ];
   box.replaceChildren();
   const title = document.createElement("h2");
@@ -377,10 +393,12 @@ layout(location=2) in float kind;
 layout(location=3) in vec4 inst;
 layout(location=4) in vec4 fx;
 layout(location=5) in float span;
+layout(location=6) in float impact;
 uniform mat4 uMvp;
 uniform mat4 uView;
 uniform float uTime;
-uniform vec3 uHealthy; uniform vec3 uMid; uniform vec3 uRisk; uniform vec3 uAccent; uniform vec3 uMemory;
+uniform vec3 uHealthy; uniform vec3 uMid; uniform vec3 uRisk; uniform vec3 uAccent;
+uniform vec3 uViolet; uniform vec3 uCyan; uniform vec3 uAmber;
 out vec3 vN; out vec3 vWorld; out vec3 vAlbedo; out float vKind; out float vLit; out float vLocalY; out float vViewZ;
 vec3 ramp(float t) {
   vec3 a = mix(uHealthy, uMid, smoothstep(0.0, 0.62, t));
@@ -393,8 +411,9 @@ void main() {
   p.x += inst.x; p.z += inst.y;
   vec3 albedo = ramp(clamp(inst.w, 0.0, 1.0));
   albedo = mix(albedo, uAccent, fx.w * 0.55);
-  albedo += uAccent * fx.y * 0.45;
-  albedo += uMemory * fx.z * 0.7;
+  albedo = mix(albedo, uViolet, clamp(fx.y, 0.0, 1.0));
+  albedo = mix(albedo, uCyan, clamp(fx.z, 0.0, 1.0));
+  albedo = mix(albedo, uAmber, clamp(impact, 0.0, 1.0));
   vAlbedo = albedo;
   vN = normalize(vec3(normal.x / s, normal.y / h, normal.z / s));
   vWorld = p; vKind = kind; vLit = fx.x; vLocalY = corner.y;
@@ -578,7 +597,7 @@ function program(vs, fs, name) {
   return p;
 }
 function attribs(mask) {
-  for (let i = 0; i < 6; i++) (mask & (1 << i) ? gl.enableVertexAttribArray(i) : gl.disableVertexAttribArray(i));
+  for (let i = 0; i < 7; i++) (mask & (1 << i) ? gl.enableVertexAttribArray(i) : gl.disableVertexAttribArray(i));
 }
 function buf(data, usage) {
   const b = gl.createBuffer();
@@ -689,7 +708,7 @@ function initGl() {
   brightProg = program(quadVS, brightFS, "bloom");
   blurProg = program(quadVS, blurFS, "bloom-blur");
   compositeProg = program(quadVS, compositeFS, "bloom-composite");
-  uni.tower = grab(towerProg, ["uMvp", "uView", "uTime", "uHealthy", "uMid", "uRisk", "uAccent", "uMemory", "uKeyDir", "uKeyColor", "uRimDir", "uRimColor", "uFog", "uEye", "uFog0", "uFog1"]);
+  uni.tower = grab(towerProg, ["uMvp", "uView", "uTime", "uHealthy", "uMid", "uRisk", "uAccent", "uViolet", "uCyan", "uAmber", "uKeyDir", "uKeyColor", "uRimDir", "uRimColor", "uFog", "uEye", "uFog0", "uFog1"]);
   uni.shadow = grab(shadowProg, ["uMvp", "uAlpha"]);
   uni.solid = grab(solidProg, ["uMvp"]);
   uni.ground = grab(groundProg, ["uMvp", "uView", "uGround", "uStreet", "uFog", "uGrid", "uFog0", "uFog1"]);
@@ -791,8 +810,8 @@ function upload() {
   });
   gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
   gl.bufferData(gl.ARRAY_BUFFER, inst, gl.DYNAMIC_DRAW);
-  fxData.arr = new Float32Array(towerCount * 4);
-  for (let i = 0; i < towerCount; i++) fxData.arr[i * 4] = 1;
+  fxData.arr = new Float32Array(towerCount * 5);
+  for (let i = 0; i < towerCount; i++) fxData.arr[i * 5] = 1;
   gl.bindBuffer(gl.ARRAY_BUFFER, fxBuf);
   gl.bufferData(gl.ARRAY_BUFFER, fxData.arr, gl.DYNAMIC_DRAW);
   buildDistricts();
@@ -897,19 +916,24 @@ function paintFx() {
     const on = !selected || focus.has(b.id) ? 1 : 0;
     const pulse = pulses.get(b.id) || 0;
     const mem = pulses.get("mem:" + b.id) || 0;
-    arr[i * 4] = on;
-    arr[i * 4 + 1] = pulse;
-    arr[i * 4 + 2] = mem;
-    arr[i * 4 + 3] = hoverId === b.id ? 1 : 0;
-    if (!STILL && pulse > 0) pulses.set(b.id, Math.max(0, pulse - 0.012));
-    if (!STILL && mem > 0) pulses.set("mem:" + b.id, Math.max(0, mem - 0.01));
+    const impact = pulses.get("impact:" + b.id) || 0;
+    arr[i * 5] = on;
+    arr[i * 5 + 1] = pulse;
+    arr[i * 5 + 2] = mem;
+    arr[i * 5 + 3] = hoverId === b.id ? 1 : 0;
+    arr[i * 5 + 4] = impact;
+    if (!STILL && !replayHold) {
+      if (pulse > 0) pulses.set(b.id, Math.max(0, pulse - 0.012));
+      if (mem > 0) pulses.set("mem:" + b.id, Math.max(0, mem - 0.01));
+      if (impact > 0) pulses.set("impact:" + b.id, Math.max(0, impact - 0.01));
+    }
   });
   gl.bindBuffer(gl.ARRAY_BUFFER, fxBuf);
   gl.bufferSubData(gl.ARRAY_BUFFER, 0, arr);
 }
 function bindTowerAttribs() {
   gl.bindBuffer(gl.ARRAY_BUFFER, towerBuf);
-  attribs(0b111111);
+  attribs(0b1111111);
   gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
   gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 12);
   gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 28, 24);
@@ -920,11 +944,13 @@ function bindTowerAttribs() {
   gl.vertexAttribPointer(5, 1, gl.FLOAT, false, 20, 16);
   gl.vertexAttribDivisor(5, 1);
   gl.bindBuffer(gl.ARRAY_BUFFER, fxBuf);
-  gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 16, 0);
+  gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 20, 0);
   gl.vertexAttribDivisor(4, 1);
+  gl.vertexAttribPointer(6, 1, gl.FLOAT, false, 20, 16);
+  gl.vertexAttribDivisor(6, 1);
 }
 function clearDivisors() {
-  gl.vertexAttribDivisor(3, 0); gl.vertexAttribDivisor(4, 0); gl.vertexAttribDivisor(5, 0);
+  gl.vertexAttribDivisor(3, 0); gl.vertexAttribDivisor(4, 0); gl.vertexAttribDivisor(5, 0); gl.vertexAttribDivisor(6, 0);
 }
 function drawScene(view, mvp, time, e) {
   const fog = hexToRgb(theme.fog), span = Math.max(cam.dist * 1.4, 18);
@@ -972,7 +998,7 @@ function drawScene(view, mvp, time, e) {
     gl.vertexAttribPointer(5, 1, gl.FLOAT, false, 20, 16);
     gl.vertexAttribDivisor(5, 1);
     gl.bindBuffer(gl.ARRAY_BUFFER, fxBuf);
-    gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 20, 0);
     gl.vertexAttribDivisor(4, 1);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, towerCount);
     clearDivisors();
@@ -986,7 +1012,9 @@ function drawScene(view, mvp, time, e) {
     gl.uniform3fv(uni.tower.uMid, hexToRgb(theme.mid));
     gl.uniform3fv(uni.tower.uRisk, hexToRgb(theme.risk));
     gl.uniform3fv(uni.tower.uAccent, hexToRgb(theme.accent));
-    gl.uniform3fv(uni.tower.uMemory, hexToRgb(theme.memory));
+    gl.uniform3fv(uni.tower.uViolet, hexToRgb("#8B7CFF"));
+    gl.uniform3fv(uni.tower.uCyan, hexToRgb("#5CFFF2"));
+    gl.uniform3fv(uni.tower.uAmber, hexToRgb("#FFB020"));
     gl.uniform3fv(uni.tower.uKeyDir, [0.42, 0.84, 0.32]);
     gl.uniform3fv(uni.tower.uKeyColor, hexToRgb(theme.key));
     gl.uniform3fv(uni.tower.uRimDir, [-0.62, 0.28, -0.48]);
@@ -1254,32 +1282,95 @@ document.getElementById("q").addEventListener("input", () => {
     li.appendChild(btn); list.appendChild(li);
   });
 });
-function addActivity(event, holdCamera) {
-  const mem = event.tool === "recall" || event.tool === "remember" || event.tool === "memories_about";
-  (event.node_ids || []).forEach(id => {
-    if (mem) pulses.set("mem:" + id, 1); else pulses.set(id, 1);
-    const b = (city.buildings || [])[byId.get(id)];
-    if (b && !holdCamera && !STILL) { cam.ftx = b.x; cam.ftz = b.z; }
-  });
-  const li = document.createElement("li");
-  const time = document.createElement("time");
-  time.textContent = (event.duration_ms || 0) + " ms ";
-  const phrase = document.createElement("span");
-  phrase.textContent = event.phrase || event.tool || "tool";
-  if (mem) phrase.className = "mem";
-  const detail = document.createElement("div");
-  detail.className = "lede";
-  detail.textContent = event.summary || "";
-  li.append(time, phrase, detail);
-  document.getElementById("timeline").prepend(li);
+function kindOf(event) {
+  if (event.kind === "memory" || event.kind === "impact" || event.kind === "call") return event.kind;
+  const tool = event.tool || "";
+  if (tool === "recall" || tool === "remember" || tool === "memories_about") return "memory";
+  if (tool === "graphify_impact" || tool === "impact_and_risk" || tool === "detect_changes" || tool === "affected") return "impact";
+  return "call";
 }
+function pulseEvent(event, holdCamera) {
+  const kind = kindOf(event);
+  const prefix = kind === "memory" ? "mem:" : kind === "impact" ? "impact:" : "";
+  (event.node_ids || []).forEach(id => {
+    pulses.set(prefix + id, 1);
+    const b = (city.buildings || [])[byId.get(id)];
+    if (b && !holdCamera && !STILL && followLive) { cam.ftx = b.x; cam.ftz = b.z; }
+  });
+}
+function renderTimeline(upto) {
+  const list = document.getElementById("timeline");
+  list.replaceChildren();
+  activityEvents.slice(0, upto).slice(-12).forEach((event, index, rows) => {
+    const li = document.createElement("li");
+    if (index === rows.length - 1) li.className = "current";
+    const time = document.createElement("time");
+    time.textContent = (event.duration_ms || 0) + " ms ";
+    const phrase = document.createElement("span");
+    phrase.textContent = event.phrase || event.tool || "tool";
+    phrase.className = kindOf(event);
+    const detail = document.createElement("div");
+    detail.className = "lede";
+    detail.textContent = event.summary || "";
+    li.append(time, phrase, detail);
+    list.appendChild(li);
+  });
+}
+function showReplay(upto) {
+  pulses.clear();
+  const start = Math.max(0, upto - 3);
+  for (let i = start; i < upto; i++) pulseEvent(activityEvents[i], true);
+  renderTimeline(upto);
+  const label = document.getElementById("scrub-label");
+  label.textContent = followLive ? "Live" : upto + " / " + activityEvents.length;
+}
+function addActivity(event, holdCamera) {
+  activityEvents.push(event);
+  const input = document.getElementById("scrub");
+  input.max = String(activityEvents.length);
+  const summary = document.getElementById("activity-summary");
+  summary.textContent = activityEvents.length + " recorded tool call" + (activityEvents.length === 1 ? "." : "s.");
+  if (!followLive) return;
+  input.value = String(activityEvents.length);
+  replayHold = false;
+  pulseEvent(event, holdCamera);
+  renderTimeline(activityEvents.length);
+  document.getElementById("scrub-label").textContent = "Live";
+}
+const scrub = document.getElementById("scrub");
+scrub.addEventListener("input", () => {
+  clearInterval(playTimer);
+  const upto = Number(scrub.value);
+  followLive = upto >= activityEvents.length;
+  replayHold = !followLive;
+  showReplay(upto);
+});
+document.getElementById("scrub-play").onclick = () => {
+  if (!activityEvents.length) return;
+  clearInterval(playTimer);
+  followLive = false;
+  replayHold = false;
+  let frame = Number(scrub.value);
+  if (frame >= activityEvents.length) frame = 0;
+  playTimer = setInterval(() => {
+    frame += 1;
+    scrub.value = String(frame);
+    showReplay(frame);
+    if (frame >= activityEvents.length) {
+      clearInterval(playTimer);
+      followLive = true;
+      replayHold = false;
+      document.getElementById("scrub-label").textContent = "Live";
+    }
+  }, 700);
+};
 function seedActivity() {
   if (!selected) return;
   const link = (city.links || {})[selected.id] || {};
   const ids = [selected.id, ...(link.callers || []).slice(0, 2), ...(link.callees || []).slice(0, 2)];
-  addActivity({tool: "graphify_impact", phrase: "computing impact of " + selected.label, duration_ms: 24, summary: selected.why || "", node_ids: [selected.id]}, true);
-  addActivity({tool: "graphify_trace", phrase: "tracing callers of " + selected.label, duration_ms: 11, summary: "Callers ride the arc into the selection.", node_ids: ids}, true);
-  addActivity({tool: "recall", phrase: "recalling memory about " + selected.label, duration_ms: 7, summary: "Memory read.", node_ids: [selected.id]}, true);
+  addActivity({tool: "graphify_impact", kind: "impact", phrase: "computing impact of " + selected.label, duration_ms: 24, summary: selected.why || "", node_ids: [selected.id]}, true);
+  addActivity({tool: "graphify_trace", kind: "call", phrase: "tracing callers of " + selected.label, duration_ms: 11, summary: "Callers ride the arc into the selection.", node_ids: ids}, true);
+  addActivity({tool: "recall", kind: "memory", phrase: "recalling memory about " + selected.label, duration_ms: 7, summary: "Memory read.", node_ids: [selected.id]}, true);
 }
 function boot() {
   if (!gl) { document.getElementById("status").textContent = "WebGL2 is unavailable in this browser."; return; }
