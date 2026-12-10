@@ -9,7 +9,7 @@ on:
       pages:
         description: Deploy the static city-map console to GitHub Pages
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -20,4 +20,7 @@ jobs:
   refresh:
     uses: ./.github/workflows/cartograph-refresh-reusable.yml
     with:
-      pages: ${{ github.event_name == 'workflow_dispatch' && inputs.pages }}
+      # Schedule always asks for Pages. A manual run follows the checkbox,
+      # which defaults to on. The reusable workflow skips the deploy, and
+      # stays green, until Settings → Pages → Source is GitHub Actions.
+      pages: ${{ github.event_name != 'workflow_dispatch' || inputs.pages }}

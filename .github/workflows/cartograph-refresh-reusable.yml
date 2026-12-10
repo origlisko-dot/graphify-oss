@@ -30,9 +30,32 @@ jobs:
           publish: "true"
           branch: ${{ inputs.branch }}
 
-  pages:
+  pages-check:
     needs: refresh
     if: inputs.pages
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.enabled.outputs.enabled }}
+    steps:
+      - name: Check whether GitHub Pages is enabled
+        id: enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          gh api "repos/${{ github.repository }}/pages" >/tmp/pages.json
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=GitHub Pages is not enabled::Open Settings → Pages → Build and deployment, set Source to GitHub Actions, and re-run this workflow. That single choice publishes the cartograph-data console."
+          fi
+
+  pages:
+    needs: pages-check
+    if: needs.pages-check.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

@@ -222,7 +222,7 @@ docker build -t cartograph .
 docker run -e CARTOGRAPH_API_KEY=secret -p 8080:8080 -v "$PWD":/work -w /work cartograph
 ```
 
-GitHub Actions refreshes the graph every day (`.github/workflows/cartograph-refresh.yml`) and can publish it on the `cartograph-data` branch. Another repo adopts the same job with:
+GitHub Actions refreshes the graph every day (`.github/workflows/cartograph-refresh.yml`, 06:17 UTC) and force-pushes `graph.json`, `city.json`, `index.html`, and `wiki.md` to the `cartograph-data` branch. The same workflow deploys that static console to GitHub Pages once Pages is enabled. This fork's automation token cannot flip that setting. The one click is **Settings → Pages → Build and deployment → Source: GitHub Actions**. The next scheduled run (or **Actions → Cartograph daily refresh → Run workflow**, with "pages" checked) then publishes the city. Until that click, the refresh job stays green and prints the same instruction. Another repo adopts the same job with:
 
 ```yaml
 jobs:
