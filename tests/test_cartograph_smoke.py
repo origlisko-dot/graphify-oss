@@ -47,6 +47,7 @@ def _env(home: Path, root: Path) -> dict[str, str]:
 def _write_fixture(root: Path) -> None:
     (root / "app.py").write_text(
         "def format_name(name):\n"
+        "    \"\"\"Trim whitespace around a display name before it is shown.\"\"\"\n"
         "    return name.strip()\n"
         "\n"
         "def greet(name):\n"
@@ -143,6 +144,7 @@ async def _call_all(url: str) -> dict[str, dict]:
                 "list_repositories": {},
                 "graphify_help": {"topic": "tools"},
                 "graphify_find": {"name": "format_name"},
+                "graphify_find_nl": {"query": "trim whitespace around a display name", "semantic": True},
                 "search": {"query": "greet"},
                 "fetch": {"id": "format_name"},
                 "graphify_node": {"symbol": "calculate_total"},
@@ -176,7 +178,8 @@ async def _call_all(url: str) -> dict[str, dict]:
             }
             out: dict[str, dict] = {}
             for name, arguments in calls.items():
-                result = await session.call_tool(name, arguments)
+                tool = "graphify_find" if name == "graphify_find_nl" else name
+                result = await session.call_tool(tool, arguments)
                 assert not result.is_error, f"{name} is_error: {result}"
                 text = "".join(getattr(block, "text", "") for block in result.content)
                 assert text.strip(), f"{name} returned an empty body"
@@ -238,6 +241,10 @@ def test_http_smoke_calls_every_hosted_tool(tmp_path: Path) -> None:
     find = payloads["graphify_find"]
     assert find["resolved"] == "exact"
     assert "format_name" in {_bare(hit["label"]) for hit in find["matches"]}
+    natural = payloads["graphify_find_nl"]
+    assert natural["resolved"] == "semantic"
+    assert _bare(natural["matches"][0]["label"]) == "format_name"
+    assert "format_name" not in "trim whitespace around a display name"
 
     assert "greet" in {_bare(hit["label"]) for hit in payloads["search"]["matches"]}
     assert _bare(payloads["fetch"]["node"]["label"]) == "format_name"

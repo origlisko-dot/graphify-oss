@@ -25,19 +25,53 @@ runs:
       with:
         python-version: ${{ inputs.python-version }}
 
+    - name: Restore the search index and embedding model
+      uses: actions/cache@v4
+      with:
+        path: |
+          .cartograph/ann
+          .fastembed-cache
+        key: cartograph-ann-${{ github.sha }}
+        restore-keys: |
+          cartograph-ann-
+
     - name: Install Cartograph
       shell: bash
       run: |
         python -m pip install --upgrade pip
         if [ -f pyproject.toml ]; then
-          pip install '.[mcp]'
+          pip install '.[mcp]' fastembed usearch
         else
-          pip install 'graphifyy[mcp]'
+          pip install 'graphifyy[mcp]' fastembed usearch
+        fi
+
+    - name: Restore the index published on the data branch
+      if: ${{ !hashFiles('.cartograph/ann/meta.json') }}
+      shell: bash
+      env:
+        BRANCH: ${{ inputs.branch }}
+      run: |
+        git fetch origin "$BRANCH" || exit 0
+        if git cat-file -e "origin/$BRANCH:ann/meta.json" 2>/dev/null; then
+          mkdir -p .cartograph
+          git archive "origin/$BRANCH" ann | tar -x -C .cartograph
         fi
 
     - name: Refresh the graph
       shell: bash
+      env:
+        FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.fastembed-cache
       run: python -m graphify.cartograph refresh --out "${{ inputs.out }}" --no-pull
+
+    - name: Publish the search index next to the graph
+      shell: bash
+      env:
+        SRC: ${{ inputs.out }}
+      run: |
+        if [ -d .cartograph/ann ]; then
+          mkdir -p "$SRC/ann"
+          cp -a .cartograph/ann/. "$SRC/ann/"
+        fi
 
     - name: Upload graph artifact
       uses: actions/upload-artifact@v4
