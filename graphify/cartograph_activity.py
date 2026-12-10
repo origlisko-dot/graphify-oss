@@ -24,9 +24,22 @@ _SECRET_VALUE = re.compile(
     r"(?i)(sk-[a-z0-9]{8,}|ghp_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{8,}|bearer\s+\S+)"
 )
 
+_MEMORY_TOOLS = frozenset({"recall", "remember", "memories_about"})
+_IMPACT_TOOLS = frozenset({"graphify_impact", "impact_and_risk", "detect_changes", "affected"})
+
+
+def tool_kind(name: str) -> str:
+    """Color class for the city: cyan memory, amber impact, violet for every other call."""
+    if name in _MEMORY_TOOLS:
+        return "memory"
+    if name in _IMPACT_TOOLS:
+        return "impact"
+    return "call"
+
+
 _PHRASES = {
-    "graphify_callers": "tracing callers of {target}",
-    "graphify_callees": "tracing callees of {target}",
+    "graphify_callers": "tracing callers of {symbol}",
+    "graphify_callees": "tracing callees of {symbol}",
     "graphify_impact": "computing impact of {target}",
     "impact_and_risk": "computing impact and risk of {target}",
     "recall": "recalling memory about {query}",
@@ -157,7 +170,8 @@ def record_tool_call(name: str, arguments: dict, result_text: str, duration_ms: 
         "duration_ms": round(duration_ms, 1),
         "summary": summary,
         "node_ids": _node_ids(payload) if isinstance(payload, dict) else [],
-        "memory": name in {"remember", "recall", "memories_about"},
+        "kind": tool_kind(name),
+        "memory": name in _MEMORY_TOOLS,
         "memory_write": name == "remember",
     }
     path = _log_path()

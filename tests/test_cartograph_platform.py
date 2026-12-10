@@ -11,7 +11,7 @@ import networkx as nx
 import pytest
 
 from graphify.cartograph import dispatch
-from graphify.cartograph_activity import record_tool_call, redact, session_report
+from graphify.cartograph_activity import record_tool_call, redact, session_report, tool_kind
 from graphify.cartograph_ci import impact_markdown
 from graphify.cartograph_city import THEMES, build_city, build_scene, theme_risk_distance
 from graphify.cartograph_history import collect_history, write_history
@@ -200,6 +200,10 @@ def test_activity_redacts_secrets_and_summarizes_the_session():
     assert "s3cret" not in blob
     assert report["sessions"][0]["memories_written"] == 1
     assert report["sessions"][0]["memories_read"] == 1
+    assert report["sessions"][0]["events"][0]["kind"] == "memory"
+    assert report["sessions"][0]["events"][1]["kind"] == "memory"
+    assert tool_kind("graphify_impact") == "impact"
+    assert tool_kind("graphify_callers") == "call"
     assert redact({"password": "hunter2"})["password"] == "[redacted]"
 
 
@@ -419,6 +423,12 @@ def test_console_is_webgl_and_city_has_territories(tmp_path):
     assert "dist > reach" in page
     assert "Farther calls, not drawn across the city" in page
     assert "function advanceParticles" in page
+    assert 'id="scrub"' in page
+    assert "Replay the session" in page
+    assert "#8B7CFF" in page and "#5CFFF2" in page and "#FFB020" in page
+    assert "uAmber" in page
+    assert 'pulses.delete("mem:" + id)' in page
+    assert 'pulses.delete("impact:" + id)' in page
     assert "const FLOW_PARTICLES = 6" in page
     assert "ribbon.push" not in page
     graph = tmp_path / "graph.json"
