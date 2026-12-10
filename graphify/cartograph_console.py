@@ -1293,6 +1293,12 @@ function pulseEvent(event, holdCamera) {
   const kind = kindOf(event);
   const prefix = kind === "memory" ? "mem:" : kind === "impact" ? "impact:" : "";
   (event.node_ids || []).forEach(id => {
+    // The newest event owns the tower. Leaving an older channel at full
+    // strength lets amber win in the shader after the highlighted event
+    // has moved on, and the scrubber freezes that color.
+    pulses.delete(id);
+    pulses.delete("mem:" + id);
+    pulses.delete("impact:" + id);
     pulses.set(prefix + id, 1);
     const b = (city.buildings || [])[byId.get(id)];
     if (b && !holdCamera && !STILL && followLive) { cam.ftx = b.x; cam.ftz = b.z; }

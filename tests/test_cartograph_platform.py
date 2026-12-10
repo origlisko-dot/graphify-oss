@@ -427,6 +427,8 @@ def test_console_is_webgl_and_city_has_territories(tmp_path):
     assert "Replay the session" in page
     assert "#8B7CFF" in page and "#5CFFF2" in page and "#FFB020" in page
     assert "uAmber" in page
+    assert 'pulses.delete("mem:" + id)' in page
+    assert 'pulses.delete("impact:" + id)' in page
     assert "const FLOW_PARTICLES = 6" in page
     assert "ribbon.push" not in page
     graph = tmp_path / "graph.json"
