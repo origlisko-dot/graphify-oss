@@ -33,7 +33,7 @@ def _norm(matrix: np.ndarray) -> np.ndarray:
 
 # Bump when the indexed document changes shape, so an on-disk index is rebuilt
 # instead of mixing old vectors with new text.
-TEXT_VERSION = 2
+TEXT_VERSION = 3
 
 
 def node_text(data: dict) -> str:

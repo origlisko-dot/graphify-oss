@@ -52,7 +52,8 @@ The short text above is why both models miss at least half the questions.
 The index now stores, for each symbol, one document: kind, name, qualified
 name, signature, docstring or leading comment, the body excerpt (the first
 20 lines after the signature and docstring, capped at 600 characters, and
-stopping at the next definition in the file), the
+stopping at the next code or document definition in the file; a reference
+comment is not a definition), the
 repo-relative path, and up to five caller names and five callee names.
 CamelCase and snake_case identifiers in that text are also split into words.
 Rationale nodes are not separate rows; their text is attached to the symbol
@@ -101,7 +102,8 @@ at the 95th percentile.
 
 Refreshing an existing index re-embeds only documents whose content hash
 changed, then deletes and inserts those keys in usearch and those rows in
-FTS.
+FTS. The stored text version is 3. An index from an earlier version is
+rebuilt on the next refresh instead of being served as-is.
 
 | | time | documents embedded |
 | --- | --- | --- |

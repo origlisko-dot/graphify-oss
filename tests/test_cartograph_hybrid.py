@@ -143,6 +143,41 @@ def test_semantic_find_answers_from_the_docstring(tmp_path):
     assert "format_name" not in "trim whitespace around a display name"
 
 
+def test_a_reference_comment_does_not_end_the_function(tmp_path):
+    from graphify.cartograph_text import build_documents
+
+    (tmp_path / "app.js").write_text(
+        "function alpha() {\n"
+        "  // See ADR-0001\n"
+        "  return authenticate(token)\n"
+        "}\n"
+        "\n"
+        "function beta() {\n"
+        "  return 0\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    graph = nx.DiGraph()
+    graph.add_node("alpha", label="alpha()", source_file="app.js", source_location="L1", file_type="code")
+    graph.add_node("adr", label="ADR-0001", source_file="app.js", source_location="L2", file_type="doc_ref")
+    graph.add_node("beta", label="beta()", source_file="app.js", source_location="L6", file_type="code")
+    docs = build_documents(graph, tmp_path)
+    assert "authenticate" in docs["alpha"]
+
+
+def test_an_older_index_version_is_rebuilt(tmp_path):
+    from graphify.cartograph_ann import TEXT_VERSION, load_store
+
+    graph = _two_node_graph(tmp_path)
+    sync_index(graph, tmp_path, embedder=TrigramEmbedder())
+    meta_path = tmp_path / ".cartograph" / "ann" / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["text_version"] == TEXT_VERSION
+    meta["text_version"] = TEXT_VERSION - 1
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    assert load_store(tmp_path) is None
+
+
 def test_excerpt_stops_at_the_next_definition(tmp_path):
     from graphify.cartograph_text import build_documents
 

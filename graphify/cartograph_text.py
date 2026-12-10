@@ -20,6 +20,9 @@ DOC_CHARS = 500
 SIGNATURE_CHARS = 240
 NEIGHBOR_LIMIT = 5
 _SKIP_FILE_TYPES = frozenset({"rationale"})
+# Only real definitions end the previous symbol. A doc_ref is an ADR/RFC
+# mention inside a function, not the next definition.
+_BOUNDARY_TYPES = frozenset({"code", "document"})
 _PARENT_RELS = {"method": 0, "defines": 1, "contains": 2}
 _CALL_RELS = frozenset({"calls", "indirect_call", "call"})
 _CAMEL = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
@@ -344,11 +347,17 @@ def _qualified(graph, nid, parents: dict, file_nodes: set) -> str:
     return ".".join(parts)
 
 
+def _is_boundary(data: dict) -> bool:
+    if is_file_node(data):
+        return False
+    return str(data.get("file_type") or "") in _BOUNDARY_TYPES
+
+
 def _definition_ends(graph) -> dict:
     """Last source line of each definition, so a short symbol does not absorb the next one."""
     grouped: dict[str, list[tuple[int, object]]] = {}
     for nid, data in graph.nodes(data=True):
-        if str(data.get("file_type") or "") == "rationale" or is_file_node(data):
+        if not _is_boundary(data):
             continue
         source = str(data.get("source_file") or "")
         line = _line_no(data.get("source_location"))
