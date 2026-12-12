@@ -20,6 +20,9 @@ DOC_CHARS = 500
 SIGNATURE_CHARS = 240
 NEIGHBOR_LIMIT = 5
 _SKIP_FILE_TYPES = frozenset({"rationale"})
+# Only real definitions end the previous symbol. A doc_ref is an ADR/RFC
+# mention inside a function, not the next definition.
+_BOUNDARY_TYPES = frozenset({"code", "document"})
 _PARENT_RELS = {"method": 0, "defines": 1, "contains": 2}
 _CALL_RELS = frozenset({"calls", "indirect_call", "call"})
 _CAMEL = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
@@ -273,13 +276,17 @@ def _docstring(lines: list[str]) -> tuple[str, int]:
     return text[:DOC_CHARS], cursor
 
 
-def _slice_source(lines: list[str], start: int | None) -> tuple[str, str, str]:
+def _slice_source(lines: list[str], start: int | None, end: int | None = None) -> tuple[str, str, str]:
     if not lines or start is None or start < 1 or start > len(lines):
         return "", "", ""
     index = start - 1
     signature = _signature(lines, index)
     comments = _leading_comments(lines, index)
-    window = lines[index:index + EXCERPT_LINES]
+    # `end` is the last line of this definition (the line before the next one).
+    last = index + EXCERPT_LINES
+    if end is not None and end >= start:
+        last = min(last, end)
+    window = lines[index:last]
     doc, consumed = _docstring(window[1:])
     body_lines = window[1 + consumed:]
     excerpt = "\n".join(line.rstrip() for line in body_lines).strip()
@@ -340,6 +347,37 @@ def _qualified(graph, nid, parents: dict, file_nodes: set) -> str:
     return ".".join(parts)
 
 
+def _is_boundary(data: dict) -> bool:
+    if is_file_node(data):
+        return False
+    return str(data.get("file_type") or "") in _BOUNDARY_TYPES
+
+
+def _definition_ends(graph) -> dict:
+    """Last source line of each definition, so a short symbol does not absorb the next one."""
+    grouped: dict[str, list[tuple[int, object]]] = {}
+    for nid, data in graph.nodes(data=True):
+        if not _is_boundary(data):
+            continue
+        source = str(data.get("source_file") or "")
+        line = _line_no(data.get("source_location"))
+        if not source or line is None:
+            continue
+        grouped.setdefault(source, []).append((line, nid))
+    ends: dict = {}
+    for rows in grouped.values():
+        rows.sort()
+        for index, (line, nid) in enumerate(rows):
+            if index + 1 < len(rows):
+                end = rows[index + 1][0] - 1
+                if end < line:
+                    end = line
+            else:
+                end = line + EXCERPT_LINES - 1
+            ends[nid] = end
+    return ends
+
+
 def build_documents(graph, root: Path | None = None) -> dict[str, str]:
     """One index document per symbol, keyed by node id.
 
@@ -381,6 +419,7 @@ def build_documents(graph, root: Path | None = None) -> dict[str, str]:
 
     source_cache: dict[str, Path | None] = {}
     line_cache: dict[str, list[str]] = {}
+    ends = _definition_ends(graph)
     documents: dict[str, str] = {}
     for nid, data in graph.nodes(data=True):
         if not _indexable(data):
@@ -388,7 +427,7 @@ def build_documents(graph, root: Path | None = None) -> dict[str, str]:
         source = str(data.get("source_file") or "")
         resolved = _resolve_source(root, source, source_cache) if source else None
         lines = _read_lines(resolved, line_cache) if resolved is not None else []
-        signature, doc, excerpt = _slice_source(lines, _line_no(data.get("source_location")))
+        signature, doc, excerpt = _slice_source(lines, _line_no(data.get("source_location")), ends.get(nid))
         extra_doc = str(data.get("doc") or data.get("signature") or "")
         if not signature and extra_doc and not doc:
             signature = extra_doc[:SIGNATURE_CHARS]

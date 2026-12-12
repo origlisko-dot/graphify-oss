@@ -33,7 +33,7 @@ def _norm(matrix: np.ndarray) -> np.ndarray:
 
 # Bump when the indexed document changes shape, so an on-disk index is rebuilt
 # instead of mixing old vectors with new text.
-TEXT_VERSION = 2
+TEXT_VERSION = 3
 
 
 def node_text(data: dict) -> str:
@@ -476,9 +476,11 @@ class AnnStore:
         return self.vectors[pos]
 
     def save_usearch(self, folder: Path) -> None:
-        if self._usearch is None:
-            return
         target = folder / "index.usearch"
+        if self._usearch is None:
+            if target.is_file():
+                target.unlink()
+            return
         temporary = folder / "index.usearch.tmp"
         self._usearch.save(str(temporary))
         temporary.replace(target)
@@ -957,8 +959,12 @@ def similar_nodes(graph, nid: str, *, root: Path | None = None, limit: int = 8) 
         store = build_store(graph, embedder=TrigramEmbedder(), root=None)
         backend = store.backend
     else:
+        from graphify.cartograph_text import _indexable
+
         store = load_store(root)
-        if store is None:
+        data = graph.nodes[nid] if nid in graph else None
+        missing = store is not None and nid not in store._pos and data is not None and _indexable(data)
+        if store is None or missing:
             sync_index(graph, root)
             store = load_store(root)
         backend = store.backend if store is not None else "trigram"
